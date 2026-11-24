@@ -1,0 +1,582 @@
+# کانتکست جامع پروژه (Project Context)
+
+> **هدف:** این فایل تنها مرجع متمرکز برای درک ساختار و نحوهٔ عملکرد تمام قسمتهای پروژه است.
+> **دستور نگهداری (مهم):** از این به بعد، هر بررسی، یافتهٔ جدید، ریشهیابی یا تغییر معماری **باید به انتهای همین فایل اضافه شود** (بخش «الحاق یافتهها» در انتها). فایلهای جداگانهٔ کانتکست ایجاد نکنید. هر ورودی جدید با تاریخ و عنوان مشخص ثبت شود تا بررسی جامع پروژه همیشه در یک جا در دسترس باشد.
+
+---
+
+## فهرست مطالب
+
+1. [تاریخچه و نحوهٔ بهروزرسانی](#1-تاریخچه-و-نحوهی-بهروزرسانی)
+2. [تصویر کلی](#2-تصویر-کلی)
+3. [نقشهٔ مخزن](#3-نقشهی-مخزن)
+4. [نقطهٔ ورودی و حالت (State)](#4-نقطهی-ورودی-و-حالت-state)
+5. [جزئیات پنج قدم](#5-جزئیات-پنج-قدم)
+6. [انتقال دقیق فیلدها بین قدمها](#6-انتقال-دقیق-فیلدها-بین-قدمها)
+7. [جریان قدیمی و ایجنتهای عمومی](#7-جریان-قدیمی-و-ایجنتهای-عمومی)
+8. [Batch Testing، Jira، Newman و Gate](#8-batch-testingjira-newman-و-gate)
+9. [Testcase Box و زیرساخت مشترک](#9-testcase-box-و-زیرساخت-مشترک)
+10. [تستها و نقاط ضعف شناختهشده](#10-تستها-و-نقاط-ضعف-شناختهشده)
+11. [ریشهیابی جواب بدLLM — سرنخها](#11-ریشهیابی-جواب-بدllm--سرنخها)
+12. [الحاق یافتهها](#12-الحاق-یافتهها)
+
+---
+
+## 1. تاریخچه و نحوهٔ بهروزرسانی
+
+| تاریخ | رویداد |
+|-------|--------|
+| 2026-11-21 | ایجاد فایل — انتقال کانتکست حاصل از بررسی جامع ۵ لایهٔ پروژه (UI، Steps 1–3، Steps 4–5، Batch/Jira/Newman، Box/Infra). بررسی فقطخواندنی بود؛ هیچ فایل دیگری تغییر نکرد. |
+
+**نحوهٔ بهروزرسانی:**
+- هر یافتهٔ جدید را بهبخش ۱۲ (انتهای فایل) اضافه کنید، نه بهمتن بخشهای بالا.
+- قالب پیشنهادی برای هر ورودی:
+
+```markdown
+### YYYY-MM-DD — عنوان کوتاه
+- **لایه/فایل:** مسیر یا ماژول مربوطه
+- **یافته:** توضیح مختصر و دقیق
+- **تأثیر:** روی کدام قسمت اثر میگذارد
+- **مرجع:** file:line یا نام تست
+```
+
+---
+
+## 2. تصویر کلی
+
+پروژه در `C:\agent\agents` (branch `main`) یک **Local LLM Agent Framework** است، ولی کاربرد اصلیاش یک **ویزارد ۵قدمی Human-in-the-Loop** است که از توصیف تسک + Swagger، یک **Postman Collection v2.1** میسازد.
+
+**اصل حاکم:** LLM فقط «معنا» را تفسیر میکند؛ پایتون همهچیز را بصورت قطعی اعتبارسنجی میکند.
+
+| کاربرد | ورودی | خروجی | نقطهٔ ورود |
+|---|---|---|---|
+| Single issue (ویزارد) | تسک + snapshotهای Swagger | Collection، در حافظه | `ui/app.py` |
+| Batch testing | issueهای واجدشرایط Jira | همان ۵ قدم + Newman | `ui/batch_app.py` |
+| جریان قدیمی | URL Swagger یا YAML سناریو | فایل `*.postman_collection.json` | `src/agents/test_case_generator/agent.py` |
+
+پنج قدم:
+
+| قدم | خلاصه |
+|---|---|
+| Step 1 — Task Analysis | LLM: متن تسک → تستکیسها، نیازمندیها، متغیرها، شواهد محیطی |
+| Step 2 — API Mapping | کشف قطعی از Swagger snapshotها → LLM نگاشت (دستههای ۱۰تایی) → host selection قطعی |
+| Step 3 — Scenario Analysis | ورودی فشردهٔ Step 2 → LLM سناریو/ترتیب/وابستگی/test_design |
+| Step 4 — Postman Generation | کاملاً قطعی؛ موارد نامشخص به unresolved میروند، حدس زده نمیشود |
+| Step 5 — Final Review | فقط بازبینی؛ همان کالکشن Step 4 صادر میشود |
+
+---
+
+## 3. نقشهٔ مخزن
+
+```
+C:\agent\agents\
+├── ui/                       # ویزارد Streamlit (app, workflow, pipeline, step1..step5, formatting)
+├── src/
+│   ├── config.py             # خواندن .env
+│   ├── llm_client.py         # LLMClient + LLMResponse + usage/truncation
+│   ├── embedding_client.py   # EmbeddingClient (در جریان تستکیس استفاده نمیشود)
+│   ├── agents/
+│   │   ├── test_case_generator/   # قلب پروژه (پرامپتها + ۵ قدم + legacy)
+│   │   ├── graph.py, state.py, base_agent.py, hitl.py, example_agents.py
+│   │   └── memory_nodes.py
+│   ├── task_sources/         # Jira، TaskInput، پیوستها، Postman summary
+│   ├── batch_testing/        # کشف، SQLite، runner، artifact
+│   ├── test_execution/newman/# موتور اجرا و طبقهبندی نتایج
+│   ├── execution_gate/       # قفل اجرای سراسری
+│   ├── testcase_box/         # کتابخانهٔ ماندگار تستکیس + اجرا
+│   ├── swagger_sync/         # بهروزرسانی روزانه snapshotها
+│   ├── debug/ observability/ memory/ vector_store/ checkpointer/ cli/ api/ auth/ security/
+├── data/swagger/             # admin, customer, crm, provider, site (منبع Step 2)
+├── data/*.sqlite3            # batch / box / gate
+├── artifacts/batch_testing/  # خروجی اجراهای Batch
+├── tests/unit/...            # تستهای تمام لایهها + golden fixtures
+└── docs/architecture/        # معماری، workflow، batch، jira، testcase-box
+```
+
+**تاریخچهٔ commits مرتبط:** آخرین commit (`f8853b4`، 2026-11-15 «change promts») حدود ۹ هزار خط تغییر در پرامپتهای Step 1/2، `task_analysis.py`، `api_mapping.py`، `llm_client.py` و قابلیت جدید Postman Collection Summary از پیوستهای Jira ایجاد کرد — در ریشهیابیهای مربوط به رفتار اخیر LLM حتماً مدنظر قرار گیرد.
+
+**وضعیت مخزن هنگام بررسی (2026-11-21):** دو فایل `data/swagger/admin.json` و `data/swagger/site.json` از قبل Modified بودند (sync/swagger) — جزو کار پروژه نیستند، دست نزنید.
+
+---
+
+## 4. نقطهٔ ورودی و حالت (State)
+
+- اجرا: `uv run --group ui streamlit run ui/app.py` → `ui/app.py::main()` (`ui/app.py:436-471`).
+- `st.navigation` سه صفحه میسازد: **Single issue** (پیشفرض، `ui/app.py:446-452`)، **Batch testing** (`ui/app.py:453-458`)، **TestCase Box** (`ui/app.py:459-464`).
+- تمام حالت ویزارد در **`WorkflowState` داخل `st.session_state`** است (`ui/workflow.py`)؛ **هیچ فایل/DBای برای ویزارد وجود ندارد** — refresh بهمعنای از دست رفتن وضعیت و عدم امکان بازیابی جواب قبلی LLM است (`docs/architecture/workflow-execution.md:535`).
+
+### قواعد کلیدی `WorkflowState` (`ui/workflow.py`)
+- فیلدها: `current_step`, `results`, `approved`, `stale`, `errors`, `inputs`, `used_inputs`, `usage`, `notice`, `auto_advanced`, `blocked`, `running_step`, `run_in_progress`, `last_run`, `swagger_selection`, `task_import` (`ui/workflow.py:213-247`).
+- `is_unlocked(n)`: قدم ۱ همیشه باز؛ قدم n فقط بعد از پذیرش n−۱ (`ui/workflow.py:310-316`).
+- `approve()` (انسان) در برابر `auto_advance()` (Run All) جدا ثبت میشود (`ui/workflow.py:496-520`).
+- `record_result()` نتیجه را ذخیره، خطاها/تأییدها را پاک، `used_inputs` را تازه و نتایج بعدی را در صورت تغییر **stale** میکند (`ui/workflow.py:450-472`).
+- `record_error()` نتیجهٔ همان قدم را برمیدارد، کاربر را همانجا نگه میدارد (`ui/workflow.py:474-494`).
+- `step_inputs(n)` فقط نتایج بالادستی را که `is_stale` نیستند پاس میدهد + ورودیهای دستی غیرخالی همان قدم (`ui/workflow.py:418-432`).
+- `track_usage()` مصرف توکن هر قدم را جایگزین میکند؛ خطای میانی مصرف تا همان لحظه را نگه میدارد (`ui/workflow.py:285-307`).
+
+### موتور اجرا (`ui/pipeline.py` — بدون وابستگی Streamlit)
+- wrapperها: `run_task_analysis`، `run_api_mapping`، `run_scenario_analysis`، `run_postman_generation`، `run_final_review` (`ui/pipeline.py:175-302`).
+- `execute_step(step, state)` (`ui/pipeline.py:561-625`): بررسی ورودی → ساخت payload → (قدم ۲) plan منابع Swagger → فراخوانی generator → `unusable_reason()` → `record_result()`. **خودش approve/auto_advance نمیکند.**
+- `run_all()` (`ui/pipeline.py:660-760`): قفل `run_in_progress`، تنظیم selection به `auto`، `invalidate_from(start)`، حلقهٔ ۱←۵ با `auto_advance`، آزادسازی قفل در `finally` و ذخیرهٔ `last_run`.
+- Run All دو فازه است: Step 1 فقط پرچم `request_run_all()` را میزند (`ui/step1_task_analysis.py:343-354`) و اجرای واقعی در `_execute_run_all()` (`ui/app.py:129-155`).
+- `before_step`/`RUN_STOPPED` فقط مخصوص Batchاند؛ ویزارد از آنها استفاده نمیکند (`tests/unit/ui/test_pipeline.py:967-969`).
+
+### انتخاب منبع Swagger (قدم ۲)
+- `plan_swagger_sources(state, semantic=True)` هنگام اجرا (`ui/pipeline.py:313-336`)؛ پیشنمایش صفحه `semantic=False` است تا هر rerun LLM صدا نزند (`ui/step2_api_mapping.py:425-443`).
+- Run All همواره selection دستی را نادیده میگیرد و `auto` میکند (`ui/pipeline.py:717-719`).
+- دکمهٔ Update منابع فقط `start_refresh` میزند؛ ماشین دومرحلهای در `ui/swagger_refresh.py` (`ui/step2_api_mapping.py:290-328`)؛ mapping بصورت خودکار دوباره اجرا نمیشود.
+
+---
+
+## 5. جزئیات پنج قدم
+
+### Step 1 — تحلیل تسک (`task_analysis.py`)
+- خروجی: `task_summary`, `requirements[]`, `test_cases[]`, `variables[]`, `clarifications` و شواهد محیطی (`task_analysis.py:243-335`). `variables` همیشه در نتیجه هست؛ نبودش یعنی «هیچ متغیری درخواست نشده» (`task_analysis.py:1039`).
+- پرامپتها: `prompts/step1_task_analysis.md` (+ `step1_task_plan.md`، `step1_test_case_details.md`). ممنوعیتها: ساخت Postman/`{{...}}`/Authorization/Swagger/اجرای API — فقط `auth_intent` ثبت میشود (`step1_task_analysis.md:17-29`).
+- necessity gate هشتگانه **فقط در پرامپت** است (`step1_task_analysis.md:368-386`)؛ validator نمیتواند تستکیس «غیرضروری ولی معتبر» را رد کند.
+- ردیابی نیازمندی: `_validate_requirements`/`_validate_refs`/`_case_traceability`/`_validate_dropped`/`_apply_traceability` (`task_analysis.py:760-994`)؛ `implementation` بهتنهایی تستکیس را توجیه نمیکند؛ خروجی قدیمی بدون `requirements` هنوز پذیرفته میشود.
+- Direct call با `DIRECT_MAX_OUTPUT_TOKENS=8192` (`task_analysis.py:224-231`) و `max_retries=0`. اگر `truncation_message(raw)` true باشد، پاسخ بریده **خوانده نمیشود** و مسیر مرحلهای اجرا میشود (`task_analysis.py:1493-1513`): plan فشرده ← expansion در batchهای ۸تایی ← مونتاژ مجدد (`task_analysis.py:1657-1801`). بریدگی plan/expansion خطای صریح است، نه نتیجهٔ ناقص.
+- متغیرهای درخواستی (`variable_dependencies.py:78-90`, `221-358`): نام/scope/مسیر/مصرفکننده دقیقاً حفظ میشود؛ negative نمیتواند منبع متغیر باشد.
+- تصمیم محیطی (`environment_decisions.py:300-459`): شواهد VDI/normal با NFKC و نرمالسازی فاصله سنجیده میشوند، متن کلمهبهکلمه حفظ میشود، تعارضها نگه داشته میشوند.
+
+### Step 2 — کشف و نگاشت (`swagger_snapshots.py`, `source_selection.py`, `api_relevance.py`, `api_mapping.py`, `host_selection.py`)
+- Snapshotها از `data/swagger/*.json` خوانده میشوند؛ هنگام mapping **هیچ فراخوانی شبکهای** (`swagger_snapshots.py:1-23`). Step 2 با URLها/فایلهای محلی قدیمی هم کار میکند (`api_mapping.py:936-944`).
+- ترتیب انتخاب منبع (`source_selection.py:880-1106`): URL صریح ← endpoint صریح ← تحلیل معنایی LLM ← metadata قطعی. هر operation پیشنهادی LLM با `_verify_operation` در برابر snapshot واقعی تأیید میشود (`source_selection.py:743-777`)؛ ابهام ⇒ خطا، fallback تصادفی نداریم.
+- `api_relevance.select_candidates` (`api_relevance.py:190-225`) **fail-open** است: اگر چیزی پیدا نکند یا تقریباً همه match شوند، کاتالوگ کامل برگردانده میشود (انگیزه: جلوگیری از حذف silent؛ هزینه: پرامپت خیلی بزرگ — در کد به ۵۵٬۲۶۵ توکن input reference شده).
+- LLM نگاشت را در batchهای ۱۰تایی produce میکند (`api_mapping.py:65-78`, `658-746`)؛ ترتیب Step 1 دقیقاً بازیابی میشود. JSON خراب **یکبار** retry میشود (`MALFORMED_JSON_RETRIES=1`)، ولی **truncation retry نمیشود** (`api_mapping.py:830-835`). validation همیشه در برابر **کاتالوگ کامل** است (`api_mapping.py:856-858`) — operation خارج از candidateها پذیرفته میشود (`test_llm_truncation.py:669`).
+- `postman_evidence` از Jira/Postman فقط **شاهد مشورتی** است، منبع technical truth Swagger است (`step2_api_mapping.md:194-209`).
+- انتها: `host_selection.resolve_hosts` (`host_selection.py:187-318`) بصورت قطعی `{{base_url}}`/`{{base_url_vdi}}` را تعیین میکند؛ تعارض/رد ⇒ `CONFLICT`/`NEEDS_REVIEW`، fallback بیصدا نداریم.
+
+### Step 3 — سناریو و وابستگی (`scenario_analysis.py`, `test_design.py`)
+- ورودی **قرارداد فشردهٔ Step 2** (`compact_step2_result`، `api_mapping.py:512-568`): `services`، `host_resolution` و `postman_evidence` حذف میشوند؛ فقط `mappings` + تعریف operationهای referenceشده میماند (جلوگیری از `Request Entity Too Large`). اعمال در `ui/pipeline.py:233-259`.
+- LLM خروجی: `scenarios`, `execution_order`, `data_dependencies`, `clarifications`, `test_design` (`scenario_analysis.py:92-160`).
+- لایهٔ قطعی: حذف فیلدهای محیطی Step 1 (`environment_decisions.py:508-512`)، تأیید ارجاعها، cycle detection (`scenario_analysis.py:404-438`, `1247-1270`)، سنجش پارامترها/response paths (`scenario_analysis.py:582-696`) و **اولویت مطلق متغیرهای صریح کاربر** بر پیشنهاد LLM (`scenario_analysis.py:777-1157`) — مسیر ناسازگار حفظ + clarification، نه جایگزینی بیصدا.
+- `test_design` (`test_design.py:651-811`): Authorization ممنوع (`test_design.py:454-455`)، مقدار مستند لازم، نقض قید فقط برای negative/boundary با assertion رد مجاز (`test_design.py:758-773`)، در غیر این صورت case `pending`.
+- Step 3 truncation را صریحاً تشخیص میدهد (`truncation_message`) و **دقیقاً یکبار** با `_COMPACT_RETRY_NOTE` و همان سقف تلاش میکند؛ بریدگی مجدد ⇒ خطای صریح (هیچ ترمیم/پذیرشِ JSON ناقصی وجود ندارد) (`scenario_analysis.py:1443-1469`). پاسخِ غیربریده همان مسیرِ قبل (`extract_json_object`) را دارد (`json_output.py:29-64`).
+
+### Step 4 — ساخت Postman (`postman_generation.py`, `postman_builder.py`)
+- **کاملاً قطعی**، بدون LLM/شبکه (`postman_generation.py:1649-1662`). بررسی ورودیها: `extract_test_cases`, `extract_services`, `extract_mappings`, `extract_step3_sections` (`postman_generation.py:196-279`).
+- جای نگاشت نشده، میزبان حلنشده، method/path ناقص، عملیات کشفنشده یا طراحی معلق ⇒ `unresolved` (`postman_generation.py:877-959`)، **حدس زده نمیشود**. اگر هیچ caseای قابل ساخت نباشد، `PostmanGenerationError` (`postman_generation.py:970-981`).
+- assertion وضعیت اختراع نمیشود: منفی ⇒ بدون assertion؛ مثبت فقط با دقیقاً یک 2xx مستند (`postman_generation.py:561-588`).
+- `_producers_first` (`postman_generation.py:1069-1160`) topological sort پایدار و warning در جابهجایی؛ حلقه ⇒ ترتیب دستنخورده + warning.
+- `PostmanBuilder` (`postman_builder.py`): `Authorization: {{token}}` روی **همهٔ** درخواستها، تنها نقطهٔ اعمال (`postman_builder.py:53-61`, `316-342`)؛ متغیرtoken همیشه تعریف میشود (`188-232`)؛ متغیر میزبان فقط `{{base_url}}`/`{{base_url_vdi}}` و نباید در Collection variable باشد (`223-227`)؛ اسکریپت unset→بررسی 2xx/مسیر/غیرخالی→set (`529-605`) و guard با `pm.execution.skipRequest()` (`607-652`).
+- اعتبارسنجیها: `validate_collection` (`1249-1347`)، `check_variables_are_available` (`1379-1406`)، `check_dependency_wiring` (`1482-1569`)، `missing_requested_variables` (`1572-1622`).
+
+### Step 5 — بازبینی (`final_review.py`)
+- کالکشن را **تغییر نمیدهد**؛ همان شیء Step 4 صادر میشود (`final_review.py:1146-1149`).
+- وضعیتها (`final_review.py:85-93`): وجود issue ⇒ `blocked`؛ review item/warning ⇒ `needs_review`؛ وگرنه `ready` (`926-940`). ابهام business بهتنهایی `blocked` نیست.
+- ورودی خراب مراحل به issue تبدیل میشود، نه استثنا (`invalid_step1_input` … `invalid_step4_input`، `1007-1041`). دستهها: پوشش، نگاشت، Step 3، وابستگی، فراداده Step 4، میزبان (`354-654`).
+- `Step5Result` شامل `review`, `metrics`, `artifacts.postman_collection` (`1136-1150`)؛ `export_unavailable_reason` (`ui/step5_final_review.py:239-258`) قدیمی بودن/نبود کالکشن/blocked بودن را مسدود میکند.
+
+---
+
+## 6. انتقال دقیق فیلدها بین قدمها
+
+| مسیر | محتوا | جزئیات |
+|---|---|---|
+| Step 1 → Step 2 | `test_cases` کامل + تصمیم محیطی | `extract_test_cases` (`api_mapping.py:447-477`)؛ `resolve_hosts(step1_result, ...)` (`992-994`). متغیرها/`requirements`/شواهد محیطی **به LLM mapping نمیروند**. |
+| Step 2 → Step 3 | قرارداد فشرده | حفظ: `mappings` (همان ترتیب)، `clarifications`، تعریف operationهای referenceشده. حذف: `services`، `host_resolution`، `postman_evidence` (`api_mapping.py:512-568`). mapping حلنشده حلنشده باقی میماند. |
+| Step 3 → Step 4 | Step 2 **کامل** لازم است | Step 4 برای `host_resolution` و ترکیب `auth_intent` با قرارداد auth به Step 2 کامل نیاز دارد، نه نسخهٔ فشرده. |
+| Step 4 → Step 5 | همان کالکشن | بدون تغییر، بدون متادیتای Step 5 (`final_review.py:1146-1149`)؛ تست `test_step5_final_review.py:236-261` تضمینش میکند. |
+
+---
+
+## 7. جریان قدیمی و ایجنتهای عمومی
+
+- `agent.py::TestCaseGeneratorAgent.run`: ابتدا YAML سناریو، سپس URL Swagger (خطای سناریو بیصدا به Swagger تبدیل نمیشود، `agent.py:139-161`). خروجی در `src/agents/test_case_generator/output/` (`agent.py:87`, `447-464`) — فاقد Step 2 mapping/dependencies و host selection پویای ویزارد.
+- `testcase_generator.py`: مدلهای `SaveVariable`, `RequiredVariable`, `Assertion`, `TestCase`, `TestCaseSuite` (`110-180`)؛ `_build_scenario_baseline` (`925-943`) سناریوها را بصورت قطعی به اسکلت تبدیل میکند؛ LLM فقط refinement اختیاری description/body/field assertion (`948-957`, `1306-1397`) و method/path/status/ترتیب را تغییر نمیدهد.
+- `graph.py`: router → `research`/`summarize`/`general`/`test_case_generator` (+ اختیاری `rag`) (`graph.py:26-29`, `61-115`)؛ پیادهٔ ایجنتها در `example_agents.py` است (پوشههای `router/`, `research/`, `summarizer/`, `general/` **وجود ندارند**). `BaseAgent` مسئول PromptGuard/LLMClient/تزریق memory (`base_agent.py:11-64`)؛ HITL در CLI (`hitl.py:9-35`).
+- تعارض پرامپت قدیمی: `prompts/system.md:3-30` و `rules.md:8-58` «تولید Postman» و `Bearer {{token}}` میگویند، ولی Builder دقیقاً `{{token}}` را الزام میداند و پرامپتهای Steps 1–3 برعکساند. **پرامپت step-specific مرجع است.**
+
+---
+
+## 8. Batch Testing، Jira، Newman و Gate
+
+### Batch Testing
+- سه شرط دقیق کشف (`discovery.py:126-179`): `status == "Manual Test"`، ستون بُرد نگاشتهشده به `QC TEST`، برچسب دقیقاً `backend` (`Backend` رد میشود). عضویت در اسپرینت فقط نمایشی است.
+- لیست issueها در SQLite منجمد و triggerها از بهروزرسانی تاریخچه جلوگیری میکنند (`storage.py:218-238`). حداکثر یک lease و یک batch `RUNNING` در کل DB (`storage.py:211-217`).
+- ترتیب امنیتی runner (`runner.py:417-591`): refusal → Gate → lease → token → Jira/LLM → Newman (دوباره Gate قبل از Newman). توکن هر نشست **یکبار** میگیرد (`runner.py:685-717`)، در حافظه میماند و با پایان نشست پاک میشود. انقضای میانی جبران نمیشود. **exactly-once تضمین نمیشود**؛ Retry میتواند همان API را دوباره بفرستد.
+- Artifact فقط فهرست مجاز: `execution_summary.json`, `collection.json`, `step1..step5.json`, `newman-report.html/json`, `result.json` (`artifacts.py:22-37`)؛ نوشتن اتمی، redaction و fail-closed (`executor.py:855-997`).
+- Single issue و Batch دو state جدا دارند: ویزارد در حافظهٔ Streamlit، Batch در SQLite. تنها چیز مشترک نشست Jira است (`ui/batch_app.py:83`).
+
+### Jira / task sources
+- `JiraClient` عمداً **read-only**؛ هر متد غیر GET با `JiraWriteBlockedError` رد میشود (`client.py:125-131`). ADFS SAML + PAT (`auth.py:112-227`)؛ MFA خودکار نمیشود.
+- پیوستها فقط `.txt/.md/.json/.yaml/.yml/.pdf`، بدون OCR (`attachments.py:36-38`, `89-113`)؛ بودجهٔ متن رعایت میشود، حذف بیصدا وجود ندارد (`jira/importer.py:137-166`).
+- Postman Collection Summary فقط **شاهد ساختاری** است، نه requirement و نه منبع evidence محیطی (`task_sources/postman.py:1-33`, `sources.py:65-83`).
+
+### Newman
+- preflight فقطخواندنی، بررسی JSON/ساختار Postman و میزبان `{{base_url}}`/`{{base_url_vdi}}`، ثبت SHA-256 (`preflight.py:1-13`). توکن فقط از طریق `TESTAGENT_NEWMAN_ENV_VARS` به پروسهٔ فرزند (`engine.py:311-315`) و `Bearer` فقط در مرز Newman اضافه میشود (`engine.py:102-104`)؛ `runner.js:47-62` آنرا از `process.env` حذف میکند.
+- scratch خصوصی `<TEMP>/agents-newman-engine/run-*` با ACL (`scratch.py:53-127`)؛ redaction دو لایه، باقی ماندن secret ⇒ `ERROR`/`SANITIZATION_FAILED` (`engine.py:334-347`).
+- طبقهبندی `ERROR > FAIL > PASS` بر اساس assertion (`classify.py:4-14`, `60-167`) — **کد خروج و کد HTTP معیار PASS نیستند**؛ خطای شبکه بر FAIL مقدم است؛ نبود assertion ⇒ PASS با هشدار.
+- Node + `newman` + `newman-reporter-htmlextra` الزامی (`locator.py:54-96`)؛ Windows Job Object supervision (`supervision.py`).
+
+### execution_gate
+- قفل OS (`gate.lock`) + SQLite، فقط `BATCH`/`BOX`، fail-closed (`execution_gate/__init__.py:15-40`)؛ مسیر UNC رد میشود؛ heartbeat کهنه اجازهٔ تصاحب نمیدهد (`gate.py:19-21`)؛ release قفل OS را حتماً آزاد میکند (`gate.py:388-425`).
+
+### swagger_sync
+- سه حالت `run`, `check`, `dry-run` (`job.py:59-73`)؛ retry تا موفقیت پیشفرض مگر تنظیم سقف (`job.py:14-24`)؛ `--dry-run` حتی log/report نمینویسد (`__main__.py:84-88`)؛ Task Scheduler با `-m src.swagger_sync run --if-due` (`task.py:44`).
+
+---
+
+## 9. Testcase Box و زیرساخت مشترک
+
+### Testcase Box
+- کتابخانهٔ ماندگار و نسخهدار، DB جداگانه `data/testcase_box/box.sqlite3` (`db.py:34-35`)، `application_id=0x54434258` («TCBX») و schema v4 (`migrations.py:58-59`, `469`). فایل بیگانه/ناقص رد میشود (`db.py:80-111`)؛ مهاجرت v4 خودکار نیست (فقط روی DB موقت تست شده — `docs/architecture/testcase-box-execution.md:306`).
+- **کاملاً جدا از LLM/memory/vector/checkpointer/observability**؛ تنها وابستگیهای مجاز `src.auth`, `src.execution_gate`, `src.test_execution.newman` در `runner.py` (`test_contract.py:193-259`).
+- مالکیت با `owner_token` + `lease_generation` (`storage.py:965-997`)؛ `take_over_run` با generation بالاتر (`1322-1348`)؛ فقط heartbeat کافی نیست (`1313-1320`).
+- preparation/statusها (`preparation.py:82-85`)، `RunProfile` با فیلد ناشناخته رد (`run_profile.py:76-138`)، planning فقطخواندنی و pin (`run_planning.py:65-71`, `236-319`)، collection fail-closed (`collection_preparation.py:103-142`).
+- **PASS بدون assertion ⇒ `UNVERIFIED`** (`runner.py:1069-1075`)؛ «پایان تأییدشدهٔ پروسه» نیازمند `process_id` + `exit_code` (`runner.py:246-274`). recovery ترتیبمشخص: بررسی → Gate → بررسی مجدد → `take_over_run` → `finish_run` (`recovery.py:188-345`).
+
+### LLMClient و سایر زیرساخت
+- `LLMClient(user_id, agent_name)` اجباری (`llm_client.py:354-380`)؛ `max_tokens=None` ⇒ حذف کلید (پیشفرض ۱۰۲۴، `llm_client.py:277-284`)؛ Task Analysis صریحاً ۸۱۹۲ میفرستد؛ `LLM_MAX_OUTPUT_TOKENS_TASK_ANALYSIS` **دیگر اثری ندارد** (`config.py:111-114`).
+- `LLMResponse` subclass `str` با `finish_reason`, توکنها, `truncated` (`llm_client.py:28-118`)؛ usage دقیقاً یکبار و قبل از `gen.update` (`419-467`)؛ لاگ فقط فرادetadata امن (محتوا/system prompt چاپ نمیشود). هدرهای `x-client-id/user-id/request-id` و `verify=LLM_SSL_VERIFY` (`287-304`). Langfuse path exist ولی **`obs.flush()` بعد از `return` قرار دارد و غیرقابلدسترس است** (`llm_client.py:467-469`). `stream_chat` فاقد usage/truncation است (`471-493`).
+- `EmbeddingClient` در جریان تستکیس **استفاده نمیشود**؛ متن کامل ورودی را لاگ میکند (`embedding_client.py:36`)؛ فقط در RAG/ingest/memory/vector store مصرف میشود.
+- Logging: سطوح TRACE..ERROR/OFF (`debug/levels.py:17-23`)، driverهای file/console (`debug/config.py:45-71`)، تنظیمات per-agent (`116-134`)؛ driver نامعتبر ⇒ **صفر handler** (نه خطا).
+- Memory/VectorStore/Checkpointer/Observability: subsystem های مستقل، بدون نقش در جریان ۵ قدم و Box.
+
+---
+
+## 10. تستها و نقاط ضعف شناختهشده
+
+- pytest با `--cov=src --cov-fail-under=80` (`pyproject.toml:52-63`)؛ golden fixtures Step 4/5 بایتبهبایت مقایسه میشوند (`test_golden_backward_compat.py:47-100`)؛ `tests/conftest.py:16-22` توکن Podium را خالی میکند.
+- مستندات کهنه/ناقص: امضای قدیمی `LLMClient` (`core-clients.md:26`)؛ آمار متناقض تستها (۳۰۶/۹۳٪ در `testing.md:245-247` و ۴۵۱/۹۴٪ در `roadmap.md:8`)؛ دو سند ناموجود در `docs/index.md:22-23` (`observability.md`, `technical_ingest.md`)؛ ادعای منسوخ «شکست کامل pytest» (`project-architecture.md:378-382`)؛ `src.ingest` وجود ندارد ولی CLI/testهای technical ingest به آن reference میدهند؛ CLI فقط `ingest-business`/`ingest-technical` دارد (فاقد Batch/Newman/Jira/swagger).
+- API (`business_chat.py`): CORS پیشفرض `["*"]`، endpointها بدون احراز هویت (`115-156`)؛ `/categories`/`/providers` از env میآیند نه اسکن زنده.
+- **پیتفالهای جریان اصلی (مرتبط با ریشهیابی):**
+  1. تعارض پرامپت قدیمی `system.md`/`rules.md` با پرامپت step-specific.
+  2. `api_relevance` fail-open ⇒ پرامپت Step 2 بزرگ (۵۵٬۲۶۵ توکن).
+  3. batching Step 1 (۸تایی) و Step 2 (۱۰تایی) ⇒ از دست رفتن context بین دستهها.
+  4. شکاف قراردادی: پرامپت Step 3 میگوید هر case در سناریو حتماً در `execution_order` باشد (`step3_scenario_analysis.md:424-426`)، ولی **validator چنین چک صریحی ندارد** (`scenario_analysis.py:496-579`).
+  5. UI: `pending_input_changes()` هشدار میدهد ولی `approve()` فقط `is_stale()` را چک میکند (`workflow.py:434-505`) ⇒ نتیجهٔ مبتنی بر ورودی قدیمی قابل تأیید است. `step_inputs()` هم فقط نتایج `stale` را حذف میکند، نه `is_out_of_date`.
+  6. UI: اثرانگشت preview Step 2 در هر render دوباره نوشته میشود (`step2_api_mapping.py:437-456`) و با اثرانگشت اجرای واقعی (`pipeline.py:595-611`) متفاوت ⇒ نتیجه «out of date» و صادرات مسدود.
+  7. Run All پرچم را با `pop` مصرف میکند (`components.py:177-183`)؛ قطع اجرا ⇒ retry خودکار ندارد.
+  8. ویزارد فقط در session memory است — جواب LLM اجرای single issue **قابل بازیابی از فایل نیست**؛ قدیمیترین artifactهای Batch مربوط به 2026-11-12اند، نه اجرای جاری شما.
+
+---
+
+## 11. ریشهیابی جواب بدLLM — سرنخها
+
+> سؤال کاربر (هنوز حلنشده): «من یک تسکی رو به صورت single issue اجرا کردم ولی با توجه به دیتاهایی که تسک داشت، این جواب از llmئی که ست کرده بودم گرفتم. علت رو ریشه یابی کن»
+>
+> **بلوک مسدودکننده:** متن دقیق جواب LLM، دیتای ورودی تسک، شمارهٔ قدمی که جواب در آن تولید شد و تنظیمات model/base URL **هنوز ارائه نشدهاند**. تا آن زمان نمیتوان نتیجهٔ نهایی داد؛ هرچه زودتر این موارد را بگیرید.
+
+محتملترین علل بر اساس کد (برای بررسی هدفمند پس از دریافت دادهها):
+
+| علت بالقوه | محل / عامل | نحوهٔ تشخیص |
+|---|---|---|
+| ترانکیشن خروجی | Step 1: `task_analysis.py:1493-1513`؛ Step 2: `api_mapping.py:830-835`؛ **Step 3 فاقد تشخیص صریح** (`scenario_analysis.py:1419-1431`) | بررسی `finish_reason`/`truncated` در لاگ metadata یا Langfuse |
+| JSON leakage / متن اطراف JSON | `json_output.py:29-64`؛ پرامپت Step 2 صریحاً جملاتی چون «I will generate the JSON now» را ممنوع کرده (`step2_api_mapping.md:124-141`) | متن خام پاسخ (در لاگ محتوا چاپ نمیشود — `llm_client.py:431`) |
+| پرامپت متناقض قدیمی | `system.md`/`rules.md` در برابر step-specific | مقایسهٔ رفتار با commit `f8853b4` (تغییر پرامپتها) |
+| fail-open فیلتر و پرامپت خیلی بزرگ | `api_relevance.py:217-221` | لاگ input token Step 2 |
+| دستهبندی mapping | `api_mapping.py:706-745` | تکرار همان operation با تفسیر متفاوت در دو batch |
+| انتخاب منبع / snapshot نادرست | `source_selection.py:880-1106`؛ (**admin.json/site.json از قبل Modifiedاند**) | جدول selection در Step 2 و `state.swagger_selection` |
+| Postman evidence گیجکننده | `api_mapping.py:962-973` | clarificationهای Step 2 |
+| necessity/semantic نامعتبر ولی از نظر ساختاری معتبر | `step1_task_analysis.md:368-386` (فقط پرامپت) | بازبینی انسانی Step 1 |
+| متغیر/وابستگی اشتباه Step 3 | `scenario_analysis.py:777-1157` | clarificationها و `test_design` |
+| ورودی stale در UI | `workflow.py:434-505`، `pipeline.py:717-719` | وضعیت `used_inputs` در همان session (قابل بازیابی نیست) |
+
+---
+
+## 12. الحاق یافتهها
+
+> تمام یافتهها، ریشهیابیها و تغییرات جدید **اینجا** اضافه میشوند. لطفاً قالب بخش ۱ را رعایت کنید.
+
+### 2026-11-21 — ریشهیابی خطای 504 در Step 1 (تسک PODIUM-3191، Single issue)
+
+- **لایه/فایل:** `src/llm_client.py:316-351` (سازندهٔ پیام خطا)، `src/agents/test_case_generator/task_analysis.py:224-236, 1433-1517` (فراخوانی Direct و fallback)، `src/task_sources/task_input.py:103-130` (متن تسک)، `.env.example:29-34` و `src/config.py:111-114` (مستندات کهنه).
+
+- **یافته (علت مستقیم):** جواب بدِ معنایی از LLM وجود ندارد — **مدل اصلاً پاسخی produce نکرد**.Reverse proxy روی `aifa-chatbot.dev.dotin.ir` پس از تجاوز از timeout خود، صفحهٔ HTML ۱۶۵ کاراکتری با HTTP **504 Gateway Timeout** برگرداند. OpenAI SDK آنرا بهعنوان `APIStatusError` دید و `_actionable_html_error` (`llm_client.py:316-351`) همان پیامی را که کاربر دید ساخت. کد 504 + content-type=text/html + بدنهٔ کوتاه = الگوی کلاسیک timeoutِ gateway است، **نه** اشتباه در routing (which معمولاً 404/401/400 میداد). بنابراین جملهٔ «remote service's routing/API contract ... remaining unknown» در پیام خطا گیجکننده است؛ `LLM_BASE_URL` را نباید عوض کرد.
+
+- **یافته (چرا این تسک):** Step 1 سنگینترین فراخوانی جریان است: system prompt بهتنهایی **۲۵٬۲۰۵ کاراکتر** (`prompts/step1_task_analysis.md`) + متن ساختاریافتهٔ تسک شامل ۸ کامنت، دو نمونهٔ cURL با توکن Bearer حدود ۵۰۰ کاراکتری و لیست کامل AC + خروجی تا **۸٬۱۹۲ توکن** در **یک** فراخوانی (`DIRECT_MAX_OUTPUT_TOKENS`، `task_analysis.py:231`). از طرفی `LLMClient` هیچ timeout محلی تنظیم نمیکند (`llm_client.py:365-371`) و پیشفرض SDK (حدود ۶۰۰ ثانیه) عملاً توسط timeout کوتاهتر gateway شکست میخورد. `TASK_ANALYSIS_MAX_RETRIES=0` (`task_analysis.py:236`) هم یعنی هیچ retryای وجود ندارد.
+
+- **یافته (چرا ایمنیِ داخل کد کمک نکرد):** مسیر جایگزین `_generate_staged` (plan فشرده سپس دستههای ۸تایی) **فقط** زمانی اجرا میشود که `truncation_message(raw)`=true یعنی پاسخ موفق با `finish_reason="length"` باشد (`task_analysis.py:1493-1513`). خطای 504 هیچ responseای برنمیگرداند، پس عملاً از کنار fallback رد میشود و استثنا مستقیم بالا میرود. کدخود ثابت ۸۱۹۲ را دقیقاً برای جلوگیری از 504 اضافه کرده بود (`task_analysis.py:224-230`) — یعنی تکرار همان پدیده با سقفی که هنوز برای این gateway/تسک بالاست.
+
+- **یافته (داده/امنیت):** `TaskInput.to_task_description()` کامنتها را کلمهبهکلمه وارد متن میکند (`task_input.py:122-130`) و هیچ redaction برای متن کامنت Jira وجود ندارد (فقط خلاصهٔ Postman secrets را پاک میکند). توکن Bearer موجود در Comment 1 دوبار وارد پرامپت شده است — هم حجم پرامپت را بالا برده و هم اعتبار را به ارائهدهندهٔ LLM فرستاده است. در صورت واقعی بودن باید rotate شود.
+
+- **یافته (مستندات ناسازگار):** `.env.example:29-34` و `src/config.py:111-114` میگویند Step 1 «هیچ سقفی نمیفرستد»، در حالی که کد صریحاً ۸۱۹۲ میفرستد (`task_analysis.py:1400`, `1489`). این drift احتمالاً از commit `f8853b4` است.
+
+- **تأثیر:** تنها Step 1 در حالت Single issue (و همان قدم در Batch) متأثر است؛ Steps 2–5 اجرا نشدند. جواب ذخیرهای وجود ندارد چون ویزارد فقط در `st.session_state` است.
+
+- **اقدامات پیشنهادی (بهترتیب):**
+  1. کاهش فوری ورودی: در صفحهٔ Single issue منبع تسک را دستی کنید و فقط Description + AC + کامنتهای ضروری (۱، ۴، ۷، ۸) را بگذارید؛ رشتههای cURL و توکن Bearer را حذف کنید.
+  2. اصلاح کد: در `TaskAnalysisGenerator.generate` استثنای 504/5xx را هم مانند truncation به `_generate_staged` هدایت کنید تا fallback فقط به `finish_reason` وابسته نباشد؛ و/یا `DIRECT_MAX_OUTPUT_TOKENS` را کاهش دهید تا زودتر وارد مسیر مرحلهای شود. (توجه: مرحلهٔ plan هیچ fallbackای ندارد — `task_analysis.py:228-230`.)
+  3. زیرساخت: همراه `x-request-id: a80bb981-c374-4f0a-b178-fb8fa1dc9575` از صاحب سرویس LLM بخواهید timeout مسیر `/v1/chat/completions` یا تأخیر upstream را بررسی کند — علت واقعی 504 همانجاست.
+  4. امنیت: redaction برای توکنهای موجود در کامنتها قبل از `build_prompt` و چرخش توکن لورفته.
+
+- **مرجع:** پیام کاربر (خطای کامل + متن PODIUM-3191)؛ `src/llm_client.py:316-351`, `src/agents/test_case_generator/task_analysis.py:224-236, 1484-1513`, `src/task_sources/task_input.py:103-130`.
+
+### 2026-11-22 — حذف timeoutِ سمت پروژه از Step 1 (تسک ۱۷۰٬۰۰۰ کاراکتری)
+
+- **لایه/فایل:** `src/llm_client.py:354-394` (سازندهٔ `LLMClient`)، `src/agents/test_case_generator/task_analysis.py:236-243, 1487-1492` (ساختِ کلاینتِ Step 1)، `tests/unit/clients/test_llm_client.py`, `tests/unit/test_case_generator/test_task_analysis.py`, `tests/unit/test_case_generator/test_task_analysis_diagnostics.py`.
+
+- **یافته (منبع timeout):** هیچ متغیرِ محیطی یا کدی در مخزن timeoutای برای LLM تنظیم نمیکرد. منبعِ «۶۰۰ ثانیه» پیشفرضِ خودِ OpenAI SDK است (`openai.DEFAULT_TIMEOUT` با `read=600`) که چون `OpenAI(...)` بدونِ آرگومانِ `timeout` ساخته میشد اعمال میگردید. پاسخِ JSONای که کاربر نشان داد (`"detail": "Request to LLM timed out."`, `timeout_seconds: 600`) و رشتههای `Request to LLM timed out` / `timeout_type` / `ReadTimeout` **هیچکجای مخزن وجود ندارند** — postfixِ `chat/completions` و wrapper/ gateway بیرونی آنها را میسازد. 504 با `text/html` هم از همان gateway است (`elapsed_to_headers_s=300.023`)، نه از پروژه و نه اشتباهِ routing.
+
+- **تغییر:** `LLMClient` آرگومانِ اختیاری `disable_timeout=False` دارد؛ وقتی `True` باشد دقیقاً `timeout=None` به `OpenAI` داده میشود تا httpx هیچ connect/read/write/pool timeoutای از سمت پروژه اعمال نکند. `TaskAnalysisGenerator.generate` با ثابتِ `TASK_ANALYSIS_DISABLE_TIMEOUT=True` فقط کلاینتِ Step 1 را اینگونه میسازد؛ همان کلاینت برای تمام مراحلِ Step 1 (Direct، plan و expand) استفاده میشود. `max_retries=0` دستنخورده ماند. Steps 2–5 و Embedding هیچ آرگومانِ timeoutای نگرفتند و پیشفرضِ SDK را حفظ کردند.
+
+- **تأثیر و مرز مسئولیت:** از این پس Step 1 توسط سقف ۶۰۰ ثانیهای SDK قطع نمیشود. اگر ارائهدهنده/ gatewaytimeout بدهد، همان خطا (JSONِ wrapper یا 504HTML) بدونِ جعل یا ترمیم از سمت پروژه بالا میآید و پیامِ خطا متعلق به همان لایه است. حذفِ timeoutِ محلی به معنی حذفِ timeoutِ خارجیِ gateway نیست؛ 504 مشاهدهشده مربوط به تنظیماتِ سرویسِ میزبان است و باید همانجا بررسی شود.
+
+- **تست:** ۱۹۲ تستِ هدف (`test_llm_client.py`, `test_task_analysis.py`, `test_task_analysis_diagnostics.py`) Pass شدند. assertingها: پیشفرضِ SDK برای بقیهٔ ایجنتها، `timeout=None` فقط با `disable_timeout=True`، همنشینی با `max_retries=0`، ردِ مقادیرِ غیرِ بولی، اسکنِ منبع مبنی بر این که فقط `task_analysis.py` از `disable_timeout` استفاده میکند، و بررسیِ `request.extensions["timeout"]` با مقادیرِ `None` در تمام درخواستهای Step 1.
+
+- **مرجع:** پیامِ کاربر (JSONِ timeout، خطای 504 و لاگِ ترمینال)؛ `src/llm_client.py:354-394`, `src/agents/test_case_generator/task_analysis.py:236-243, 1487-1492`.
+
+### 2026-11-22 — تکرار 504 post-change: بررسی اعمال و اصلاح پیام خطا
+
+- **سؤال کاربر:** «من دوباره همین خطارو گرفتم، آیا تغییرات اعمال شده در کد پروژه؟» همان 504ِ HTML با `x-request-id: d1be6dad-2ad2-498f-9d71-b344e4502556` و همان JSONِ `ReadTimeout`/`timeout_seconds: 600`.
+
+- **بررسی اعمال:** `git status` و `git diff` نشان میدهند `disable_timeout` در `src/llm_client.py:354-394` و `TASK_ANALYSIS_DISABLE_TIMEOUT=True` در `src/agents/test_case_generator/task_analysis.py:236-243, 1487-1492` هنوز در working tree هستند.فرایندِ Streamlit در `11/22/2026 12:29:04` آغاز شده، در حالی که آخرین ویراییِ فایلها `12:05:37` و `11:52:26` بوده — پس فرایند running **بعد از** تغییر شروع شده و کد کهنه نیست. ورودی Step 1 از `ui/pipeline.py:175-185` مستقیماً همان `TaskAnalysisGenerator` را میسازد؛ مسیر alternativeای وجود ندارد.
+
+- **یافته (چرا همان خطا تکرار شد):** حذف timeoutِ SDK فقط سقفِ **سمت پروژه** را برداشت. شاهدِ قبلی `elapsed_to_headers_s=300.023` نشان میدهد gatewayِ `aifa-chatbot.dev.dotin.ir` خودش حدود ۳۰۰ ثانیه timeout دارد و زودتر از ۶۰۰ ثانیهٔ SDK پاسخ 504 میدهد. JSONِ `ReadTimeout` با `timeout_seconds: 600` هم متعلق به wrapper/سرویسِ بیرونی است و در مخزن وجود ندارد. بنابراین تکرار 504 دلیل بر اعمالنشدن تغییر نیست؛ برعکس، این همان « timeout از سمت LLM/زیرساختِ خارجی» است که درخواست شده بود. تا timeoutِ gateway/wrapper بالا برده نشود یا ورودی Step 1 کوچک نشود، این خطا باقی میماند.
+
+- **تغییر تکمیلی:** متنِ `_actionable_html_error` (`src/llm_client.py:329-350`) اصلاح شد تا عبارت گیجکنندهٔ «routing/API contract ... remaining unknown» حذف شود. اکنون صریحاً میگوید HTML 504 یعنی upstream gateway/proxy timeout، نه اشتباه routing و نه خطای JSONِ OpenAI-compatible؛ URL دستکاری نشده است. نوعِ استثنا، status code، request id و بدنهٔ اصلی (`body`/`__cause__`) دستنخوردهاند.
+
+- **تست:** ۷۰ تستِ هدف (`test_llm_client.py`, `test_llm_error_diagnostics.py`, `test_task_analysis_diagnostics.py`) Pass شدند.
+
+- **مرجع:** پیامِ کاربر (request idِ جدید + JSONِ timeout)； `git status`/`git diff`؛ `Get-CimInstance Win32_Process`؛ `src/llm_client.py:329-394`, `src/agents/test_case_generator/task_analysis.py:236-243, 1487-1492`, `ui/pipeline.py:175-185`.
+
+### 2026-11-22 — کاهشِ ورودیِ Step 1 برای تسکهای خیلی بزرگ (انتخاب: «فقط کاهش ورودی»)
+
+- **لایه/فایل:** `src/agents/test_case_generator/task_condenser.py` (جدید)، `prompts/step1_task_condense.md` (جدید)، `task_analysis.py:49-65, 1467-1502, 1552-1594`، `task_analysis_diagnostics.py:22-27, 189-197`، `tests/unit/test_case_generator/test_task_condenser.py` (جدید)، `test_task_analysis.py`، `test_task_analysis_diagnostics.py`.
+
+- **تصمیم کاربر:** پس از مقایسهٔ سه مسیر، «فقط کاهش ورودی Step 1» انتخاب شد؛ درخواستِ بالا بردنِ timeoutِ gateway از سمت ما مطرح نمیشود و تنظیماتِ خارجی دستکاری نمیشوند.
+
+- **یافته (چرا کاهش لازم است):** system promptِ Step 1 بهتنهایی ~۲۵٬۲۰۰ کاراکتر است و متنِ تسکِ ۱۷۰٬۰۰۰کاراکتری در یک فراخوانی Direct، gateway را قبل از produce شدنِ پاسخ timeout میکند. تجربهٔ قبلی نشان داد حذفِ timeoutِ SDK (`timeout=None`) تنها سقفِ سمت پروژه را برمیدارد؛ gateway حدود ۳۰۰ ثانیه timeout دارد و همان 504 HTML برمیگرداند. بنابراین علتِ قابلِ کنترل از سمت مخزن، حجمِ پرامپت است نه retry یا timeoutِ محلی.
+
+- **تغییر (معماری):** فشردهسازِ source-aware فقط وقتی اجرا میشود که `len(task_description) > 40_000`. متن بر اساسِ سرصفحههای `## Description` / `### Comment N` / `### Attachment: file` به قطعههای حداکثر ۱۸٬۰۰۰کاراکتری تقسیم میشود؛ متنِ دستیِ بدونِ سرصفحه یک منبعِ `Task description` است. هر قطعه با همان `LLMClient`ِ Step 1 (بدون timeout، `max_retries=0`) و مرحلهٔ عیب‌یابیِ جدیدِ `condense i/n` (`max_tokens=2048`) به حداکثر ۸ حقیقتِ ≤۴۰۰کاراکتر تبدیل میشود. بودجهٔ حقایق بصورت پویا طوری محاسبه میشود که بدترین حالتِ رندering زیرِ سقفِ ۳۶٬۰۰۰کاراکتر بماند. خروجیِ هر قطعه سختگیرانه بررسی میشود: فقط کلیدِ `facts`، فقط سه کلیدِ `source/kind/text`، `source` دقیقاً برچسبِ همان قطعه، `kind` از لیستِ بسته، متنِ غیرخالی و کوتاهتر از سقف، و بدونِ برشِ خودکارِ اضافات. جملاتِ صریحِ VDI/normal عیناً در بخشِ جداگانهٔ شاهدِ محیطی حفظ میشوند.
+
+- **تغییر (ادغام):** متنِ فشرده تنها جایگزینِ `task_description` در `build_prompt`، مسیرِ Direct و مسیرِ مرحلهای (plan/expand) میشود. `sources` و `build_postman_summary(sources)` دستنخوردهاند و `extract_environment_decisions` همچنان در برابرِ منابعِ اصلی سنجیده میشود. خطای فشردهساز (JSON نامعتبر، حقیقتِ نامعتبر، نتیجۀ خالی، پاسخِ بریده، تجاوز از سقف) به `TaskAnalysisError` صریح تبدیل میشود؛ هیچ fallbackِ بیصدا به پرامپتِ ۱۷۰٬۰۰۰کاراکتری وجود ندارد. خطای شبکه/ gateway همانطور که هست بالا میرود. ورودیهای کوچک پیام و تعداد فراخوانیهای دقیقاً قبلی را دارند.
+
+- **تأثیر:** Step 1 تسکهای خیلی بزرگ را به ~۱۰–۱۱ فراخوانیِ کوچکِ فشردهساز + همان فراخوانیِ تحلیل تبدیل میکند؛ پرامپتِ نهایی به جای ۱۷۰٬۰۰۰ کاراکتر زیرِ ۳۶٬۰۰۰ کاراکتر میماند. نیازمندیها بیصدا حذف نمیشوند (در صورتِ عدمِ اعتبار، کلِ قدم خطا میدهد) و شواهدِ محیطی هنوز از متنِ اصلی تأیید میشوند. Steps 2–5 و تنظیماتِ gateway تغییری نکردهاند.
+
+- **تست:** ۱۸۷ تستِ هدف Pass شدند (فشردهساز، Step 1، diagnostics). تستِ ۱۷۰٬۰۰۰+ کاراکتری تأیید میکند که حقایقِ آخرین کامنت و جملۀ VDI در متنِ فشرده ماندهاند، تمامِ قطعات شمارهگذاری شدهاند و پیامِ نهایی کوچک است؛ تستِ ادغام تأیید میکند که شاهدِ محیطی در برابرِ `Comment 9`ِ اصلی پذیرفته میشود. full suite: **۴٬۵۰۵ Pass، ۶ Skip، ۱۲ Fail، ۱۵ Error** — همان ۱۲ شکست/خطای شناختهشدهٔ قبلی (`src.ingest`، `src.agents.rag`، تنظیمات SSL، rotation و parameterized test) و هیچ موردِ جدیدی مربوط به Step 1.
+
+- **مرجع:** `src/agents/test_case_generator/task_condenser.py`, `prompts/step1_task_condense.md`, `task_analysis.py:_condense_for_analysis`, `tests/unit/test_case_generator/test_task_condenser.py`, `test_task_analysis.py::TestTaskAnalysisGenerator::test_large_task_is_condensed_and_original_sources_are_kept`, خروجیِ `uv run pytest ... --continue-on-collection-errors`.
+
+> **توجه برای کاربر:** چون Streamlit از قبل در حال اجرا است، برای دیدنِ کدِ جدید باید فرایندِ آن را متوقف و دوباره `uv run --group ui streamlit run ui/app.py` را اجرا کنید (مانند پیامِ قبلی).
+
+### 2026-11-22 — بریدگیِ خروجیِ فشردهساز در قطعهٔ ۶ و تکرارِ ایمن
+
+- **لایه/فایل:** `src/agents/test_case_generator/task_condenser.py`، `prompts/step1_task_condense.md`، `task_analysis.py:_condense_for_analysis`، `tests/unit/test_case_generator/test_task_condenser.py`.
+
+- **یافته (خطای جدید کاربر):** پس از اجرای مجدد، Step 1 با پیامِ `Condense chunk 6 reached the provider output limit; no partial facts were used.` شکست خورد. این خطا مربوط به **خروجیِ فشردهساز** است، نه فراخوانیِ اصلیِ ۱۷۰٬۰۰۰کاراکتری و نه timeoutِ SDK/gateway. با تنظیماتِ قبلی (قطعهٔ ۱۸٬۰۰۰کاراکتر، حداکثر ۸ حقیقتِ ۴۰۰کاراکتری، `max_tokens=2048`) مدل در قطعهٔ ششم به سقفِ خروجی خورد و چون کد عمداً JSONِ نیمهکاره را رد میکند، کلِ قدم خطا داد — رفتارِ بیصدا نبود، ولی بودجه برای چنین تسکی بیشازحد خوشبینانه بود.
+
+- **تغییر:** سقفها محافظهکارتر شدند: `CONDENSE_CHUNK_CHARS=12_000`، `CONDENSE_MAX_FACTS_PER_CHUNK=4`، `CONDENSE_MAX_FACT_CHARS=250`، `CONDENSE_MAX_OUTPUT_TOKENS=1_024`. اگر با وجودِ اینها پاسخِ یک قطعه بریده شود، **یکبار** همان قطعه با `max(1, facts//2)` حقیقت و `max(80, chars//2)` کاراکتر تکرار میشود؛ پرامپتِ retry حاوی یادداشتِ صریحِ «پاسخِ قبلی بریده شد، فقط قویترین حقایق» است و متنِ فشرده تعدادِ قطعاتِ تکرارشده و توضیحِ «second pass» را در `"Condensation metadata"` ثبت میکند. `CondensedTask.retried_chunks` نیز در لاگِ `_condense_for_analysis` ثبت میشود. اگر بارِ دوم هم بریده شود، خطای صریح با ذکرِ بودجهٔ کوچکتر بالا میرود؛ هیچ حقیقتِ ناقصی پذیرفته نمیشود و منابعِ اصلی همه دستنخوردهاند.
+
+- **تأثیر:** احتمالِ برخورد به سقفِ خروجیِ ارائهدهنده در فشردهساز بهشدت کاهش مییابد و در صورتِ وقوع، بازیابی بجای شکستِ کلِ Step 1 انجام میشود — بدونِ حذفِ بیصدا و بدونِ تغییرِ مسیرِ شاهدِ محیطی. ورودیهای کوچک (`<=40_000`) و Steps 2–5 دقیقاً همان قبل میمانند.
+
+- **تست:** ۲۱۱ تستِ هدف Pass شدند (فشردهساز، Step 1، diagnostics، LLM client). تستِ جدید شبیهسازی میکند که قطعهٔ ۱ ابتدا بریده شود و سپس با بودجهٔ نصف پاسخِ معتبر بدهد؛ بررسی میکند `retried_chunks == 1`، کاهشِ `max_facts`/`max_fact_chars` در پرامپتِ دوم، یادداشتِ retry و ثبتِ metadata. تستِ قبلی به «دو بار بریدگی ⇒ خطای صریح» تغییر یافت. full suite: **۴٬۵۰۶ Pass، ۶ Skip، ۱۲ Fail، ۱۵ Error** — همان شکستها/خطاهای شناختهشدهٔ قبلی (`src.ingest`، `src.agents.rag`، SSL، rotation، parameterized test)، بدونِ موردِ جدید در Step 1. ruff روی فایلهای تغییریافته Pass شد.
+
+- **مرجع:** `src/agents/test_case_generator/task_condenser.py` (`CONDENSE_*`, `condense_task`, `render_condensed_task`), `prompts/step1_task_condense.md:{{retry_note}}`, `task_analysis.py:_condense_for_analysis`, `tests/unit/test_case_generator/test_task_condenser.py`.
+
+> **برای کاربر:** این تغییرات هم در کد هستند؛ Streamlit را دوباره متوقف و با `uv run --group ui streamlit run ui/app.py` اجرا کنید تا نسخهٔ جدید بارگذاری شود.
+
+### 2026-11-22 — رد شدنِ حقیقتِ ۳۷۳کاراکتری توسطِ اعتبارسنجِ فشردهساز
+
+- **لایه/فایل:** `src/agents/test_case_generator/task_condenser.py`، `prompts/step1_task_condense.md`، `tests/unit/test_case_generator/test_task_condenser.py`.
+
+- **یافته (خطای دوم کاربر):** با تسکِ ۱۶۰٬۰۰۰کاراکتری، Step 1 این بار پیام داد: `Condense chunk 8, fact 1: text is 373 characters, limit is 250.` یعنی حرکتِ قبلی (کاهشِ خروجی به ۱۰۲۴ توکن) اثر کرد و پاسخ بریده نشد، ولی مدل دستورِ «حداکثر ۲۵۰ کاراکتر در هر حقیقت» را رعایت نکرد. اعتبارسنجِ سختگیرانه درست عمل کرد و JSON نامعتبر را رد کرد؛ مشکل، خوشبینانه بودنِ سقفِ ۲۵۰ و نبودِ مسیرِ تصحیحِ صریح بود.
+
+- **تغییر:** سقفِ پیشفرضِ طولِ حقیقت ۲۵۰ → ۴۰۰ شد (همان ۳۷۳کاراکتر اکنون معتبر است). چون ۱۶ قطعهٔ تسکِ ۱۶۰هزارکاراکتری با ۴ حقیقتِ ۴۰۰کاراکتری از سقفِ ۳۶هزارکاراکتر رد میشد، `_effective_fact_budget` خودکار به ۳ حقیقت در هر قطعه کاهش مییابد؛ خروجیِ JSON حدود ۱۴۰۰ کاراکتر میماند و به سقفِ ۱۰۲۴ توکن هم نمیخورد. پرامپتِ جدید صریحاً میگوید حقیقتِ بلندتر از سقف نامعتبر است و نباید جملۀ منبع را عیناً در حقیقت کپی کرد (جملاتِ محیطی جداگانه حفظ میشوند).
+
+- **تغییر (تصحیح):** علاوه بر retryِ مربوط به بریدگی، کد اکنون اگر پاسخی **بریده نشده ولی از قراردادِ حقایق خارج باشد** (طول، `source`، `kind`، کلیدها یا JSON)، **یکبار** همان قطعه را با یادداشتِ تصحیحِ دقیق (مثلاً «حقیقت ۱ سیصد و هفتاد و سه کاراکتر است، سقف ۲۵۰») و **همان بودجه** دوباره میخواهد. جلوگیری از حذفِ بیصدا: اگر پاسخِ اول N حقیقتِ معتبرالشکل داشته و پاسخِ تصحیحشده کمتر از N برگرداند، خطای صریح `corrected answer dropped facts` میدهد. اگر تصحیح هم بریده شود یا باز هم نامعتبر باشد، خطا بالا میرود. شمارشِ قطعاتِ تصحیحشده در `retried_chunks`، متنِ فشرده (`Condensation metadata`) و لاگِ Step 1 ثبت میشود.
+
+- **تأثیر:** خطای مربوط به ۳۷۳ کاراکتر دیگر رخ نمیدهد؛ در عین حال اگر مدل بارها سقف را رد کند، Step 1 بیصدا کوتاهنمیشود و حقایق حذف نمیشوند. منابعِ اصلی و مسیرِ شاهدِ محیطی همان قبلاند؛ ورودیهای کوچک و Steps 2–5 تغییری نکردهاند.
+
+- **تست:** ۲۱۵ تستِ هدف Pass شدند. مواردِ جدید: پذیرشِ حقیقتِ ۳۷۳کاراکتری با سقفِ پیشفرض؛ تصحیحِ حقیقتِ ۳۰۰کاراکتری با `fact_chars=250` بدون تغییرِ بودجه و بدون افتِ تعدادِ حقایق؛ خطای صریح وقتی تصحیح هم نامعتبر بماند؛ خطای صریح وقتی تصحیح یکی از حقایق را حذف کند. ruff Pass شد. full suite: **۴٬۵۱۰ Pass، ۶ Skip، ۱۲ Fail، ۱۵ Error** — همان شکستها/خطاهای شناختهشدهٔ قبلی (`src.ingest`، `src.agents.rag`، SSL، rotation، parameterized test)، بدونِ موردِ جدید در Step 1.
+
+- **مرجع:** `task_condenser.py` (`CONDENSE_MAX_FACT_CHARS`, `_fact_count`, `condense_task`, `render_condensed_task`)، `prompts/step1_task_condense.md:26-31`، `tests/unit/test_case_generator/test_task_condenser.py`.
+
+### 2026-11-22 — HTTP 504 مکررِ gateway در Step 1: نامشخص بودنِ مرحله و نبودِ مسیرِ جایگزین
+
+- **لایه/فایل:** `src/agents/test_case_generator/task_analysis.py`، `tests/unit/test_case_generator/test_task_analysis.py`، `tests/unit/test_case_generator/test_task_analysis_diagnostics.py`.
+
+- **یافته (خطای سوم کاربر):** پس از رفعِ خطای ۳۷۳کاراکتری، کاربر مجدداً همان `InternalServerError: ... HTTP 504 ... text/html (x-request-id: a3c3e2c7-...)` را گرفت. نکتهٔ کلیدی: پیامِ خطا **هیچ اثری از مرحلهٔ Step 1** (فشردهساز / Direct / plan / expand) نداشت، بنابراین نمیشد فهمید کدام فراخوانی ۵ دقیقه در gateway گیر کرده است. شواهدِ قبلی (`elapsed_to_headers_s=300.023`) نشان میدهد gateway/proxy زودتر از پروژه تسلیم میشود؛ `TASK_ANALYSIS_MAX_RETRIES = 0` و `disable_timeout=True` هم از قبل اعمال شدهاند، پس retryِ SDK راهحل نبود.
+
+- **تغییر — عیبپذیری (مهمترین قسمت):** کمکیهای `_is_gateway_timeout`، `_smaller_max_tokens` و `_annotate_gateway_timeout` اضافه شدند. هر خطای 504 در `_chat` **دقیقاً یکبار** با همان مرحله تکرار میشود و اگر باز هم شکست خورد، نامِ مرحله به پیامِ نهایی اضافه میگردد: `Step 1 LLM call [condense 8/16] hit an upstream gateway timeout.` یا `[direct]` / `[plan]` / `[expand 2/3]`. خطاهای غیرِ 504 دقیقاً همان قبل بالا میروند (بدون retry و بدون تغییرِ پیام). بدین ترتیب دفعهٔ بعدی دقیقاً معلوم میشود کجای Step 1 timeout شدهاست.
+
+- **تغییر — کاهشِ بار روی gateway:** همان retryِ تنها با **نصفِ `max_tokens`** اتفاق میافتد (مثلاً Direct ۸٬۱۹۲ → ۴٬۰۹۶، condense ۱٬۰۲۴ → ۵۱۲، و مراحلی که سقف نداشتند → ۴٬۰۹۶). درخواستِ یکسانِ دوباره فرستاده نمیشود؛ retry با سقفِ کوچکتر هدفش تمام شدن زودترِ پیشبارگذاری/تولیدِ پاسخ است. تلاشها و نتیجه در لاگِ فقط-فراداده ثبت میشود (هیچ متنِ پرامپت یا کلیدِ API در آن نیست).
+
+- **تغییر — مسیرِ جایگزین:** اگر فراخوانیِ big Direct حتی بعد از retry باز هم 504 بدهد، Step 1 شکست نمیخورد؛ `_staged_after_direct_gateway_timeout` همان تسکِ فشردهشده را از مسیرِ مرحلهای (برنامهٔ فشرده، سپس دستههای جزئیات) دوباره تلاش میکند. منابعِ اصلی (`sources`) باز هم تنها مبنای شاهدِ محیطاند؛ هیچ پاسخی ترمیم یا نادیده گرفته نمیشود. Steps 2–5 و ورودیهای کوچک تغییری نکردهاند.
+
+- **تأثیر و محدوده:** retryِ SDK صفر باقی ماند (صرفاً retryِ سطحِ برنامه، با HTTP requestِ مجزا و همان هدر سفارشی). سقفِ خروجیِ condense و فشردهساز دستنخوردهاند. اگر gateway بهصورتِ سیستماتیک از کار افتاده باشد، هیچ تغییری در سمتِ کلاینت نمیتواند آن را درست کند — ولی پیامِ بعدی مرحلهٔ دقیق را نشان میدهد و یک تلاشِ کوچکتر و سپس مسیرِ مرحلهای هم شانسِ موفقیت دارند.
+
+- **تست:** ۲۲۲ تستِ هدف Pass شدند. مواردِ جدید: تشخیصِ 504، نصف شدنِ سقف، تکبودنِ retry، حفظِ نوعِ خطا، idempotencyِ annotate، و fallbackِ Direct→staged. تستهای قدیمیِ diagnostics که «دقیقاً یک تلاش بعدِ 504» را قفل میکردند، مطابقِ قراردادِ جدید بهروز شدند. ruff Pass شد. full suite: **۴٬۵۱۷ Pass، ۶ Skip، ۱۲ Fail، ۱۵ Error** — همان شکستها/خطاهای شناختهشدهٔ قبلی (`src.ingest`، `src.agents.rag`، SSL، rotation، parameterized test)، بدونِ موردِ جدید در Step 1.
+
+- **مرجع:** `task_analysis.py` (`_is_gateway_timeout`, `_smaller_max_tokens`, `_annotate_gateway_timeout`, `_chat`, `_staged_after_direct_gateway_timeout`, `_direct_gateway_timeout_reason`)، `tests/unit/test_case_generator/test_task_analysis.py::TestGatewayTimeoutHandling`، `tests/unit/test_case_generator/test_task_analysis_diagnostics.py::TestGatewayTimeout` و `::TestRetryBehaviour`.
+
+### 2026-11-22 — بریدگیِ خروجیِ Direct/plan با `content_chars=0`: برنامه‌ی پرامپت و سقفِ اشتباه
+
+- **لایه/فایل:** `src/agents/test_case_generator/prompts/step1_task_plan.md` (بازنویسی)، `prompts/step1_test_case_details.md`، `src/agents/test_case_generator/task_analysis.py` (`_limit_hint`, `_chat`, `_generate_plan`)، `src/llm_client.py` (`LLMResponse.reasoning_tokens`, `_to_response`, `_log_response`)، `src/agents/test_case_generator/task_analysis_diagnostics.py` (`response_metadata`)، `tests/unit/test_case_generator/test_step1_prompt_structure.py`، `tests/unit/test_case_generator/test_output_token_limits.py`، `tests/unit/clients/test_llm_client.py`.
+
+- **یافته (خطای چهارم کاربر):** پس از رفعِ ۵۰۴، کاربر دو بریدگیِ جدید گرفت: (۱) Direct با `finish_reason='length'`, `completion_tokens=8192`, `max_tokens=8192`, `content_chars=0`; (۲) plan بعد از retryِ ۵۰۴ با `completion_tokens=4096`, `max_tokens=4096`, `content_chars=0`. یعنی مدل **تمامِ بودجهی خروجی را صرفِ استدلال (reasoning) کرده و اصلاً JSONای produce نکردهاست**. عاملِ تشدیدکننده: پرامپتِ plan حدود ۲۰٬۶۰۰ کاراکتر system داشت و قراردادِ خروجیِ پرحجمی میخواست (`checks` با جزئیاتِ field، `input_intent`، `dropped_test_cases`، شواهدِ طولانی، ...). عاملِ دوم: پیامِ خطا ادعا میکرد «هیچ max_tokens فرستاده نشد» در حالی که retry واقعاً ۴٬۰۹۶ فرستاده بود.
+
+- **تغییر — فشردهسازیِ واقعیِ plan:** `step1_task_plan.md` بازنویسی شد: system prompt ۲۰٬۶۰۰ → ~۸٬۴۶۹ کاراکتر و skeletonِ خروجی فقط `task_summary`، `requirements{id,text,kind}`، `test_cases{id,title,type,priority,related_service,auth_intent,requirement_refs}`، `clarifications`، `variables`، `environment_decisions`. فیلدهای `checks` / `input_intent` / `dropped_test_cases` و شواهدِ طولانی حذف شدند؛ `step1_test_case_details.md` طوری بهروز شد که جزئیات از `requirement_refs` و متنِ تسک مشتق شود. تمامِ قواعدِ کلیدی (عدمِ اختراع، منعِ تستهای عمومیِ اضافی، VDI/normal عیناً، ماهیتِ untrustedِ Postman summary) حفظ شدند.
+
+- **تغییر — صداقتِ پیامِ خطا:** `_limit_hint(sent_caps)` اکنون سقفهایی را که واقعاً فرستاده شدهاند گزارش میکند (مثلاً `[None, 4096]` وقتی درخواستِ اول ۵۰۴ داد و retry با نصفه انجام شد). رفتارِ قدیمی دقیقاً وقتی حفظ میشود که هیچ سقفی فرستاده نشده یا همهی سقفها برابر و غیرِ `None` باشند. `_chat` لیستِ `sent_caps` را در طولِ retry پر میکند و `_generate_plan` آن را به پیامِ بریدگی میدهد.
+
+- **تغییر — تشخیصِ آینده (`reasoning_tokens`):** `LLMResponse` اکنون `reasoning_tokens` را از `usage.completion_tokens_details.reasoning_tokens` میخواند، در `_log_response` و `response_metadata` ثبت میکند. وقتی دفعهی بعدی `content_chars=0` دیدیم، میدانیم آیا واقعاً تمامِ بودجه صرفِ reasoning شده یا علتِ دیگری است. متنِ پاسخ/Reasoning هرگز لاگ نمیشود.
+
+- **تأثیر:** احتمالِ بریدگیِ plan بهشدت کاهش یافت (قراردادِ خروجیِ کوچکتر = فضای کمتر برای استدلال)، پیامِ خطا مطابقِ واقعیت است، و تشخیصِ موردِ reasoning در آینده ممکن است. سقفِ Direct (۸٬۱۹۲)، آستانهی condense (۴۰٬۰۰۰)، منابعِ اصلی و Steps 2–5 تغییری نکردهاند؛ ورودیهای کوچک همان رفتارِ دقیقِ قبل را دارند.
+
+- **تست:** ۳۱۳ تستِ هدف Pass شدند (LLM client، output token limits، prompt structure، Step 1، diagnostics، condenser). مواردِ جدید: capture شدنِ `reasoning_tokens`، نام بردنِ سقفِ ۴٬۰۹۶ در پیامِ بریدگیِ plan بعد از ۵۰۴، کوچک ماندنِ systemِ plan (`< 10_000`) و صحتِ skeletonِ خروجی. ruff Pass شد. full suite: **۴٬۵۲۱ Pass، ۶ Skip، ۱۲ Fail، ۱۵ Error** — همان شکستها/خطاهای شناختهشدهٔ قبلی (`src.ingest`، `src.agents.rag`، SSL، rotation، parameterized test) و ۴ Passِ جدید نسبت به baseline (چهار تستِ تازه)، بدونِ موردِ جدید در Step 1.
+
+- **مرجع:** `prompts/step1_task_plan.md`, `prompts/step1_test_case_details.md`, `task_analysis.py:_limit_hint/_chat/_generate_plan`, `src/llm_client.py:LLMResponse/_to_response/_log_response`, `task_analysis_diagnostics.py:response_metadata`, `tests/unit/test_case_generator/test_step1_prompt_structure.py`, `tests/unit/clients/test_llm_client.py`.
+
+> **برای کاربر:** Streamlit را متوقف و دوباره با `uv run --group ui streamlit run ui/app.py` اجرا کنید تا نسخهی جدید بارگذاری شود؛ سپس تسکِ بزرگ را مجدداً اجرا کنید. اگر باز هم `content_chars=0` دیدید، لاگِ `reasoning_tokens` را همراه با پیام بفرستید.
+
+### 2026-11-22 — بریدگیِ خروجیِ Step 3: استدلالِ ۶٬۴۶۱ توکنه و JSON ناقص
+
+- **لایه/فایل:** `src/agents/test_case_generator/prompts/step3_scenario_analysis.md`، `src/agents/test_case_generator/scenario_analysis.py` (`_COMPACT_RETRY_NOTE`, `ScenarioAnalysisAgent.analyze`)، `tests/unit/test_case_generator/test_scenario_analysis.py`.
+
+- **یافته (خطای پنجم کاربر):** Step 3 با `LLM returned invalid JSON (Expecting ',' delimiter: line 121 column 6 (char 5867))` شکست خورد. لاگِ واقعی همان الگوی Step 1 را نشان میداد: `finish_reason='length'`, `completion_tokens=8192`, `max_tokens=8192`, `reasoning_tokens=6461`, `content_chars=6074`. یعنی مدل حدود ۶٬۴۶۱ توکن از بودجهٔ ۸٬۱۹۲ را صرفِ استدلال کرده و JSON در نزدیکیِ انتها بریده شده است. پرامپتِ Step 3 برخلاف Step 2 هیچ دستورِ «No thinking out loud» و هیچ قاعدهٔ کوتاهنویسی نداشت و قراردادِ خروجیِ پرحجمی (test_design همراه با request_values/assertions و رشتههای طولانیِ reason/evidence) میخواست. همانطور که در این فایل ثبت شده بود، Step 3 تشخیصِ صریحِ truncation نداشت و بریدگی بصورت «JSON نامعتبر» ظاهر میشد.
+
+- **تغییر — پیشگیرانه:** به بخشِ OUTPUT FORMAT پرامپتِ Step 3 همان دستورهای اثباتشدهٔ Step 2 اضافه شد: شروع با `{` و پایان با `}`، بدونِ preamble / planning / thinking out loud / self-correction / prose / code fence، و قاعدهٔ صریحِ «Be concise» برای رشتههای `reason`، `title`، `message`، `evidence` و `pending_reason` همراه با هشدار که JSON ناقص بصورتِ کلی رد میشود.
+
+- **تغییر — واکنشی:** `analyze` اکنون بریدگی را صریحاً تشخیص میدهد (`truncation_message(raw)`). در صورتِ بریدگی دقیقاً **یکبار** همان درخواست را با `_COMPACT_RETRY_NOTE` تکرار میکند: حداکثر هشت کلمه برای رشتههای توضیحی، فقط test_design لازم، و JSON کامل. هیچ قسمتی از پاسخِ نیمهکاره ترمیم، حدس یا پذیرفته نمیشود. اگر retry هم بریده شود، خطای صریح `The compact Scenario Analysis retry also reached the output token limit` بالا میرود — بجای پیامِ گیجکنندهٔ «invalid JSON».
+
+- **تأثیر:** Step 3 در برابرِ همان شرایطِ واقعی یک تلاشِ خودکارِ فشرده پیدا میکند؛ در بدترین حالت خطا دقیق، صریح و قابلِ اقدام است. ورودیها و پاسخهای غیربریده دقیقاً همان رفتارِ قبلی (یک فراخوانی) را دارند. منابعِ اصلی، Steps 1/2/4/5 و سقفِ ۸٬۱۹۲ تغییری نکردهاند.
+
+- **تست:** ۱۳۸ تستِ هدف Pass شدند (تحلیلِ سناریو + truncation). مواردِ جدید: وجودِ دستورِ کوتاهنویسی در پرامپت، تلاشِ مجددِ فشرده بعد از بریدگی، حفظِ system prompt و سقف در retry، شکستِ صریح بعد از دو بریدگی، و عدمِ retry برای JSON نامعتبرِ غیربریده. ruff Pass شد. full suite: **۴٬۵۲۵ Pass / ۶ Skipped / ۱۲ Fail / ۱۵ Error** — دقیقاً همان baseline نامرتبطِ قبل از تغییر (`src.ingest` / `src.agents.rag` / SSL / rotation / parameterized) بدونِ هیچ شکستِ جدید؛ ۴ تستِ جدیدِ Step 3 شمارندهٔ Pass را از ۴٬۵۲۱ به ۴٬۵۲۵ رساند.
+
+- **مرجع:** `prompts/step3_scenario_analysis.md:OUTPUT FORMAT`، `scenario_analysis.py:_COMPACT_RETRY_NOTE`, `scenario_analysis.py:ScenarioAnalysisAgent.analyze`، `tests/unit/test_case_generator/test_scenario_analysis.py::TestScenarioAnalysisAgent`.
+
+> **برای کاربر:** Streamlit را متوقف و دوباره با `uv run --group ui streamlit run ui/app.py` اجرا کنید تا نسخهٔ جدید بارگذاری شود؛ سپس Steps 1–5 را مجدداً اجرا کنید. مشاهدهٔ جداگانه: Step 2 در همین اجرا ۱ از ۲۴ تستکیس را نگاشت کرده (`unmapped=23`) — اگر Step 3 با موفقیت رد شد، کیفیتِ نگاشت را هم بررسی کنید.
+
+### 2026-11-22 — توقفِ Step 4: تعارضِ ۱۳ تصمیمِ محیطیِ task-wide (normal/vdi)
+
+- **لایه/فایل:** زنجیرهٔ `ui/pipeline.py:262-283` → `postman_generation.py:1649-1689`, `:877-887`, `:970-981` → `host_selection.py:204-228`, `:328-342`, `:423-435`.
+
+- **یافته (خطای ششم کاربر):** Run All از Step 3 رد شد (تلاشِ فشردهٔ جدید کار کرد: اولین پاسخ `finish_reason='length'`، `reasoning_tokens=5079`، retry با `finish_reason='stop'` و `reasoning_tokens=2964` موفق)، ولی Step 4 با `No test case could be turned into a Postman request` متوقف شد. تمام ۲۵ تستکیس پیامِ یکسانی داشتند: `Environment conflict: Conflicting task-wide environment statements (normal, vdi) apply to ...: ENV-5 … ENV-17`.
+
+- **ریشهیابی (رفتارِ عمدی، نه باگِ Step 4):** `extract_environment_decisions` (`environment_decisions.py:406-459`) شناسهها را بعد از مرتبسازی برحسبِ موقعیتِ منبع، ENV-n میدهد؛ ENV-5..ENV-17 یعنی نهم تا هفدهمین جملهٔ محیطیِ متن. پرامپتِ Step 1 (`step1_task_analysis.md:476-513`) صریحاً میگوید جملاتِ مخالف «هر دو» فهرست شوند و انتخاب نکنیم (`If two sentences disagree, list both`). `host_selection.py:204-228` تصمیمهای task-scope را به **همهٔ** تستکیسها پیوند میدهد؛ `:333` وقتی در یک سطح هم `normal` و هم `vdi` وجود داشته باشد `CONFLICT` صادر میکند و `:334` همهٔ ۱۳ تصمیمِ درگیر را در پیام میآورد. چون هیچ تصمیمِ service-scopeای وجود نداشت، هیچ کیسِ معافی نماند ⇒ ۲۵/۲۵ unresolved ⇒ Step 4 خطای صریح داد. این همان رفتارِ مستندِ «بدون fallback بیصدا» است (`PROJECT_CONTEXT.md:140`, `:148`).
+
+- **وضعیتِ شواهد:** هیچ آرتیفاکتِ Step 1 حاوی ENV-5..ENV-17 در مخزن، `artifacts`، `.streamlit` یا temp پیدا نشد (فقط متنِ خطای کاربر در session store هست). بنابراین نمیتوان تشخیص داد که آیا ۱۳ جمله واقعاً متناقضاند یا برخی جملاتِ service-specific بصورت task طبقهبندی شدهاند. جدولِ محیطی Step 1 در UI **فقط خواندنی** است (`ui/environment_view.py:25-42`) و مسیرِ تأیید/ویرایشِ هدایتشدهای وجود ندارد؛ تنها Step 4ِ مستقل اجازهٔ چسباندن JSON دستی میدهد.
+
+- **یافتهٔ جانبی:** لاگِ همان اجرا نشان میدهد Step 2 فقط ۲ از ۲۵ تستکیس را نگاشت (`mapped=2, unmapped=23`) و `not_resolved=25`. حتی پس از رفعِ تعارضِ محیطی، کیفیتِ نگاشت مانعِ گرفتنِ کالکشنِ کامل میشود — مسئلهای مستقل از Step 4.
+
+- **تصمیم:** در انتظارِ جهتگیریِ کاربر (افزودن مسیرِ رفعِ ابهامِ انسانی در مقابلِ اصلاحِ طبقهبندی بر اساسِ متنِ واقعی ENV) و درخواستِ جدولِ `environment_decisions` Step 1. هیچ کدی تغییر نکرد؛ منابعِ Swagger دستنخوردهاند.
+
+- **مرجع:** `host_selection.py:_select`، `postman_generation.py:Step4PostmanGenerator.generate`، `prompts/step1_task_analysis.md:ENVIRONMENT DECISIONS`، `tests/unit/test_case_generator/test_host_selection.py:174-188`.
+
+### 2026-11-23 — اصلاحِ طبقهبندیِ scope در تصمیماتِ محیطیِ Step 1
+
+- **لایه/فایل:** `task_condenser.py` (`_environment_sentences`, `render_condensed_task`), `prompts/step1_task_analysis.md`, `prompts/step1_task_plan.md`.
+
+- **یافته (ریشهٔ احتمالیِ خطای Step 4):** فشردهسازِ تسکهای بزرگتر از ۴۰هزار کاراکتر جملاتِ محیطی را بصورتِ bulletsِ جداگانه (`- [Comment 9; environment] It must run in VDI.`) رندر میکرد؛ تنها برچسبِ منبع در کنارِ جمله میماند و جملاتِ قبل/بعد که مشخص میکنند جمله مربوط به کدام سرویس/قابلیت است حذف میشد. Step 1 چنین جملهای را بصورتِ پیشفرض `scope=task` ثبت میکرد؛ با ترکیبِ normal/vdi در سطحِ تسک، `host_selection` برای تمامِ کیسها `CONFLICT` صادر میکرد و Step 4 متوقف میشد. پرامپت هم تنها میگفت «task یعنی کل تسک، service یعنی سرویس مشخص» و معیاری برای جملاتِ کوتاهِ بیفاعل نداشت.
+
+- **تغییر (معماری):**
+  - `_environment_sentences` اکنون علاوه بر جملۀ شاهد، حداکثر دو جملۀ قبل و دو جملۀ بعدِ همان منبع را هم نگه میدارد (`EnvironmentEvidence.before/after`). بودجه دو مرحلهای است: ابتدا **همهٔ شواهد** جای میگیرند، سپس متنِ اطراف از بودجهٔ باقیمانده؛ بنابراین کمبودِ فضا فقط متنِ اطراف را حذف میکند، نه جملۀ محیطی را. حذفِ شاهد همانند قبل با پرچمِ `omitted` و یادداشتِ صریح اعلام میشود.
+  - `render_condensed_task` متنِ اطراف را با برچسبِ `Context before/after (do not quote)` رندر میکند و صریحاً میگوید فقط جملۀ روی خطِ bullet بهعنوانِ `evidence` نقل شود؛ متنِ اطراف فقط برای تعیینِ `scope` است. ``sources`` اصلی دستنخوردهاند و اعتبارسنجیِ کلمهبهکلمه مثل قبل است.
+  - پرامپتِ Step 1 (Direct و Plan): `scope=task` فقط برای جملاتِ صریحاً سراسری («همهٔ سرویسها»، «تمامِ تسک»)؛ هر جملهای که به سرویس/اندپوینت/قابلیت/گزارش/جریان مربوط است `service` حتی اگر خودِ جمله نامی تکرار نکند — subject از جملاتِ مجاور همان منبع گرفته میشود. تصریح شد که جملۀ service-level و task-level لزوماً متناقض نیستند و هریک با scope خود نگه داشته شود (قاعدهٔ «هر دو را فهرست کن» بدونِ تغییر باقی ماند).
+
+- **چرا fail-closed حفظ شد:** هیچ تصمیمی بصورتِ خودکار task→service یا برعکس تغییر نمیکند، هیچ تعارضی حذف نمیشود و fallback بیصدا اضافه نشد. این تغییر فقط کیفیتِ ورودیِ طبقهبندی را بالا میبرد؛ اگر تعارض واقعاً در متن وجود داشته باشد، Step 4 همانند قبل صریحاً متوقف میشود.
+
+- **تستها و نتیجه:** ۶ تستِ متمرکزِ جدید (حفظِ متنِ مجاور، علامتِ «do not quote»، اولویتِ شاهد در بودجهٔ تنگ، ثبتِ `omitted`، قواعدِ scope در هر دو پرامپت، پذیرشِ تصمیمِ service-level با نامِ سرویس). تستهای متمرکز **۱۳۱ Pass**؛ ruff تمیز. full suite: **۴٬۵۳۱ Pass / ۶ Skip / ۱۲ Fail / ۱۵ Error** — دقیقاً همان baselineِ شناختهشده (`src.ingest` / `src.agents.rag` / SSL / rotation / parameterized)؛ ۶ تستِ جدید علاوه بر ۴٬۵۲۵ تستِ قبلاند.
+
+- **مرجع:** `task_condenser.py:_environment_sentences`, `task_condenser.py:render_condensed_task`, `prompts/step1_task_analysis.md:ENVIRONMENT DECISIONS`, `prompts/step1_task_plan.md:ENVIRONMENT DECISIONS`, `tests/unit/test_case_generator/test_task_condenser.py::TestEnvironmentEvidenceContext`.
+
+### 2026-11-23 — ریشهیابی و رفعِ تمامشدنِ بودجهٔ خروجی توسطِ استدلالِ پنهان در Step 1
+
+- **لایه/فایل:** `src/llm_client.py`، `src/agents/test_case_generator/task_analysis.py`، `prompts/step1_task_analysis.md`، تستهای مربوطه.
+- **یافته:** در اجرای واقعیِ تسکهای بزرگ، Step 1 با `finish_reason='length'`، `completion_tokens=8192`، `reasoning_tokens=8192` و `content_chars=0` برمیگشت — یعنی تمامِ بودجهی خروجی صرفِ استدلالِ پنهان (hidden reasoning) شده بود و هیچ JSONای تولید نمیشد. همان رفتار در retryِ مرحلهٔ plan (`max_tokens=4096`, `reasoning_tokens=4096`, `content_chars=0`) و در 504ِ تلاشِ اول تکرار شد. کاوشِ gateway نشان داد تنها کلیدی که این رفتار را عوض میکند، کلیدِ سطحِ بالایِ `enable_thinking=false` در بدنهٔ درخواست است؛ `reasoning_effort`، `reasoning.effort`، `thinking.type` و `chat_template_kwargs.enable_thinking` همگی نادیده گرفته شدند. بدونِ این کلید، کاوشِ قراردادِ محدود (فقط عنوان/نوع تستکیس) هم با استدلال پر میشد؛ با کلید، همان پرامپتِ کاملِ plan با `reasoning_tokens=0` و JSONِ کامل برگشت.
+- **تأثیر:** Step 1 اکنون تمامِ فراخوانیهای خود (condense، Direct، plan و expansion) را با `enable_thinking=False` میفرستد (`TASK_ANALYSIS_ENABLE_THINKING=False`). این پارامتر بصورتِ اختیاری (`enable_thinking: bool | None = None`) از `LLMClient.chat()` به `extra_body` منتقل میشود؛ پیشفرضِ `None` یعنی هیچ کلیدی اضافه نمیشود و رفتارِ سایر ایجنتها/مراحل دقیقاً همان قبل است. مقادیرِ غیرِ بولین با `ValueError` رد میشوند. هیچ fallback بیصدا (تغییرِ مدل، ترمیمِ JSONِ ناقص، یا پذیرشِ پاسخِ بریده) اضافه نشد. پرامپتِ Step 1 همچنین در قاعدهٔ `dropped_test_cases` سختگیرتر شد: اگر حذفِ یک تستکیس باعثِ ازدسترفتنِ پوششِ نیازمندی شود، مدل موظف است آنرا نگه دارد — چون وقتی استدلال خاموش شد، خطاهای اعتبارسنجیِ واقعی آشکار میشوند و نباید با حذفِ بیصدا پنهان شوند.
+- **تستها و نتیجه:** تستهای متمرکزِ جدید برای ارسال/عدمِ ارسالِ کلید، ردِ مقادیرِ نامعتبر، پوششِ تمامِ فراخوانیهای Step 1 (شاملِ retryِ 504) و reported شدنِ پاسخِ «فقط استدلال» بعنوانِ truncation. تستهای متمرکز **۳۳۰ Pass**؛ ruff تمیز. بررسیِ زنده با gatewayِ واقعی و تسکِ ۴۳٬۸۱۷ کاراکتری (بافعالسازیِ condensation): Direct در ~۱۵۶ ثانیه با `finish_reason='stop'`، `reasoning_tokens=0`، `content_chars=26328`، `test_cases=15`، `requirements=14` و `environment_decisions=0` کامل شد.
+- **پسرفتِ کشفشده در تستها و رفع آن:** دو fakeِ Step 1 (`_TaskAnalysisLLM` در `tests/unit/ui/test_host_matrix.py` و `tests/unit/batch_testing/test_executor.py`) امضایِ کلمهکلیدیِ سختگیرانهای داشتند و کلیدِ جدیدِ `enable_thinking` را رد میکردند (`TypeError` → ۸۴ Fail در full suite). امضای آنها را بصورتِ `enable_thinking=None` اختیاری گسترش دادیم؛ پس از آن ۱۳۷ تست مربوطه Pass شدند.
+- **نتیجهٔ نهاییِ full suite:** **۴٬۵۴۱ Pass / ۶ Skip / ۱۳ Fail / ۱۵ Error**. تمامِ ۱۳ Fail در فایلهای **تغییرنشده**اند (RAG graph، CLI help/lang، SSL config، token usage، file rotation، swagger lock) و در اجرایِ جداگانه هم شکست میخورند — همان baselineِ محیطیِ شناختهشده (تفاوتِ ۱۲→۱۳ مربوط به نوسانِ محیطی است، نه کد Step 1).
+- **مرجع:** `src/llm_client.py:_reasoning_control`، `src/agents/test_case_generator/task_analysis.py:TASK_ANALYSIS_ENABLE_THINKING`، `tests/unit/clients/test_llm_client.py::test_enable_thinking_false_is_sent_as_a_top_level_body_key`، `tests/unit/test_case_generator/test_task_analysis.py::TestReasoningControl`، `tests/unit/ui/test_host_matrix.py::_TaskAnalysisLLM`، `tests/unit/batch_testing/test_executor.py::_TaskAnalysisLLM`.
+
+### 2026-11-23 — شکستِ فشردهساز روی حقیقتِ ۵۱۳کاراکتری و رفعِ آن
+
+- **لایه/فایل:** `src/agents/test_case_generator/task_condenser.py`، پرامپتِ جدید `prompts/step1_task_condense_correction.md`، `tests/unit/test_case_generator/test_task_condenser.py`.
+- **یافته:** در اجرای واقعیِ کاربر با ۲۰ قطعه، `condense 6/20` حقیقتِ ۵۱۳کاراکتری ساخت (سقف ۴۰۰). پیامِ تصحیح، متنِ کاملِ ۱۲هزارکاراکتریِ قطعه را دوباره همراه با یادداشتی مبهم («shorten or merge wording where needed») میفرستاد؛ مدل بهجای کوتاهکردن، دو حقیقت را ادغام و حقیقتِ ۱۰۱۶کاراکتری برگرداند و فشردهساز fail-closed خطا داد. کاوشِ gateway با همان خطای اعتبارسنجی نشان داد مدل حتی با یادداشتِ صریحتر هم فقط ~۱۵٪ کوتاه میکند (۵۱۳→۴۹۶→۴۳۶) و عملاً نمیتواند خودرا زیرِ ۴۰۰ بیاورد.
+- **تأثیر:** (۱) پرامپتِ تصحیح جدا شد (`step1_task_condense_correction.md`) و فقط JSONِ ردشده + خطای دقیقِ validator را میفرستد — متنِ قطعه دوباره ارسال نمیشود، ادغام/افزودن/حذفِ حقیقت صریحاً ممنوع است و fail-closed کاملاً حفظ شده است. (۲) سقفِ پیشفرضِ `CONDENSE_MAX_FACT_CHARS` از ۴۰۰ به ۶۰۰ بالا رفت: حقیقتِ ۵۱۳کاراکتری همان بارِ اول پذیرفته میشود و بودجهٔ پویا برای ۲۱ قطعه همچنان ۱ حقیقت/قطعه (و حداکثر ۲ حقیقت) باقی میماند؛ متنِ نهاییِ فشرده ۱۲٬۱۶۲ کاراکتر شد، بهمراتب کمتر از capِ ۳۶هزار. هیچ حقیقتی بیصدا کوتاه یا حذف نشد.
+- **تستها و نتیجه:** تستِ فشردهساز **۲۷ Pass** (از جمله اینکه پرامپتِ تعمیر متنِ قطعه را حذف کرده، خطا و JSONِ ردشده را دارد و قواعدِ «طولانیتر نکن / ادغام نکن» در آن هست). تستهای متمرکزِ Step 1/2/3 و UI **۱٬۶۱۹ Pass**؛ ruff تمیز. بررسیِ deterministic با ۲۱ قطعه و حقیقتِ ۵۱۳کاراکتری: `condensed=True`, `retried_chunks=0`, `text_chars=12162`.
+- **مرجع:** `src/agents/test_case_generator/task_condenser.py:CONDENSE_MAX_FACT_CHARS`، `build_condense_prompt` (مسیرِ `correction`)، `prompts/step1_task_condense_correction.md`، `tests/unit/test_case_generator/test_task_condenser.py::test_overlong_fact_is_corrected_without_changing_the_budget`.
+
+### 2026-11-23 — رفعِ عمومیِ شکستِ فشردهساز بر روی حقایقِ بیشازحد بلند (حقیقتِ ۷۹۵کاراکتری، Step 7)
+
+- **لایه/فایل:** `src/agents/test_case_generator/task_condenser.py` (`compact_fact_text`, `validate_facts`, `CONDENSED_TASK_CHAR_CAP`) و `tests/unit/test_case_generator/test_task_condenser.py`.
+- **یافته:** پس از بالا بردنِ سقف به ۶۰۰، کاربر در استپ ۷ با `Condense chunk 7, fact 1: text is 795 characters, limit is 600` مواجه شد. یعنی صرفاً بالا بردنِ عددِ سقف، راهحلِ عمومی نبود — مدل گاهی حقیقتِ ۷۹۵کاراکتری تولید میکند و حلقهٔ تصحیح قادر به کوتاهکردنِ آن نیست (پیشتر دیده شد که فقط ~۱۵٪ کوتاه میکند یا طولانیتر برمیگرداند). کاربر صریحاً خواست «برای همه استپها برطرفش کن»، یعنی هیچ حقیقتِ بلندی نباید بتواند Step 1 را بشکند و نباید عددِ سقف مکرراً بالا برده شود.
+- **تأثیر / تصمیمِ معماری:**
+  - (۱) **فشردهسازیِ قطعی وlossless:** تابعِ جدید `compact_fact_text` هر حقیقتِ بلندتر از `max_fact_chars` را بصورتِ مکانیکی و بدونِ ازدستدادنِ محتوا، روی مرزِ جمله/کلمه به تکههایی با طولِ `<= max_fact_chars` تقسیم میکند. `validate_facts` بجایِ رد کردنِ حقیقتِ بلند (و فرستادنِ مدل به حلقهٔ تصحیح)، آنرا عیناً نگه میدارد و فقط بصورتِlossless تقسیم مینماید. بنابراین خطایِ طولِ حقیقت عملاً حذف شد و هیچ تلاشِ تصحیحِ LLMای رخ نمیدهد.
+  - (۲) **حذفِ چکِ شکنندهٔ `max_facts` پس از فشردهسازی:** تقسیمِ یک حقیقتِ بلند میتواند تعدادِ حقایق را از حدِ «تعداد حقایقِ مدل» فراتر ببرد (مثلاً ۳ حقیقتی که یکی بلند است → ۴ تکه). چون تقسیمlossless است، نباید باعثِ شکست شود؛ محدودیتِ `max_facts` فقط بر خروجیِ خامِ مدل اعمال میشود و اندازهٔ نهایی توسطِ capِ `condense_task` کنترل میگردد.
+  - (۳) `CONDENSED_TASK_CHAR_CAP` از ۳۶٬۰۰۰ به ۶۰٬۰۰۰ بالا رفت تا حتی تقسیمِ حقایقِ بلند در ۲۰ قطعه بهمراتب زیرِ cap بماند و هیچگاه مجبور به حذفِ بیصدا نشود.
+  - شواهدِ محیطی (environment) جداگانه و عیناً از منابعِ اصلی استخراج میشوند، پس تقسیمِ حقایقِ مدل تأثیری بر اعتبارسنجیِ verbatimِ Step 2 ندارد. fail-closed برای JSONِ نامعتبر کاملاً حفظ شد.
+- **تستها و نتیجه:** تستِ فشردهساز **۲۸ Pass**. بررسیِ deterministic با حقیقتِ ۷۹۵کاراکتری و ۲۰ قطعه: `condensed=True`, `retried_chunks=0`, `llm_calls=20`, `repair_used=False`, `text_chars≈19٬899`؛ حالتِ سختتر (۳ حقیقت، یکی بلند) نیز `condensed=True`, `text_chars≈22٬119`, بدونِ تصحیح. تستهای متمرکز **۱٬۶۲۱ Pass**؛ ruff تمیز. full-suite: **۱۲ failed, ۴٬۵۴۴ passed, ۶ skipped, ۱۵ errors** — همۀ شکستها در فایلهای بدونِ تغییر و پیشین/محیطی (CLI help، graph، لغزشِ روتیشنِ لاگِ ویندوز، `prompt_tokens_details`) بودند. فایلهای swaggerِ کاربر دستنخورده باقی ماندند.
+- **مرجع:** `src/agents/test_case_generator/task_condenser.py:compact_fact_text`، `validate_facts`، `CONDENSED_TASK_CHAR_CAP`، `tests/unit/test_case_generator/test_task_condenser.py::test_overlong_fact_is_auto_compacted_without_llm_correction`.
+
+### 2026-11-23 — سقفِ صریحِ ۱۶٬۳۸۴ برای «برنامه/گسترش»ِ Step 1 (رفعِ خطای provider default ۴۰۹۶)
+
+- **لایه/فایل:** `src/agents/test_case_generator/task_analysis.py` (`STAGED_MAX_OUTPUT_TOKENS`، سازندهٔ `TaskAnalysisGenerator`، `_chat`، `_limit_hint`، `_smaller_max_tokens`) و سه فایلِ تستِ `test_output_token_limits.py`، `test_llm_truncation.py`، `test_task_analysis.py`.
+- **یافته:** کارگرِ فشردهساز درست کار میکرد (`original_chars=132٬419` → `analysis_chars=30٬128`، `source_parts=20`، `facts=58`، `retried_chunks=0`)، ولی Step 1 باز هم شکست خورد: Direct با سقفِ ۸٬۱۹۲ به `finish_reason='length'` و `content_chars=32٬409` رسید؛ سپس «برنامه» چون هیچ سقفِ صریحی نداشت از پیشفرضِ ارائهدهنده (۴٬۰۹۶) استفاده کرد، ابتدا 504 داد و در retry هم دوباره `finish_reason='length'` با ۴٬۰۹۶ توکن شد. چون «برنامه» تنها مسیرِ پس از Direct است، بریدگیِ آن هیچ جایگزینی نداشت و تمامِ Step 1 fail میشد. پیامِ خطا هم اشتباه میگفت «سقف ارائهدهنده است، نه این برنامه» درحالیکه برنامه عملاً پیشفرضِ ارائهدهنده را پذیرفته بود.
+- **تأثیر / تصمیمِ معماری:**
+  - (۱) **کاوشِ gateway:** مقادیرِ `max_tokens` تا ۶۵٬۵۳۶ توسطِ gateway پذیرفته میشوند و `max_tokens` یک _سقف_ است نه هدف — مدل وقتی JSON اش کامل شد با `finish_reason='stop'` متوقف میشود. بنابراین سقفِ بزرگتر لزوماً به معنای مصرفِ آن نیست.
+  - (۲) ثابتِ جدید `STAGED_MAX_OUTPUT_TOKENS = 16_384` برای مرحلههای «برنامه» و «گسترش» بهعنوانِ پیشفرضِ سازنده اعمال میشود. آرگومانِ صریحِ `max_tokens` آنرا override میکند؛ Direct کاملاً جدا و همچنان ۸٬۱۹۲ است تا زود وارد مسیرِ مرحلهای شود. هیچ متغیرِ محیطیای این مقادیر را عوض نمیکند.
+  - (۳) retryِ تکمرحلهایِ بعد از HTTP 504 اکنون نصفِ سقفِ مرحلهها (۱۶٬۳۸۴ → ۸٬۱۹۲) میفرستد — برخلافِ قبل که از `None` به ۴٬۰۹۶ میرفت و برای «برنامه» کافی نبود.
+  - (۴) fail-closed کاملاً حفظ شد: پاسخِ بریده نه خوانده، نه ترمیم و نه حدس زده میشود (هیچ partial JSON repair و هیچ test-caseِ ناقصی پذیرفته نمیشود). ورودیهای کوچک (≤ ۴۰٬۰۰۰ کاراکتر) عملاً تحتِ تأثیر قرار نگرفتند، چون هرگز واردِ مسیرِ مرحلهای نمیشوند و Direct با `enable_thinking=False` همانند قبل است.
+  - (۵) `_limit_hint` و پیامهای خطا اکنون سقفهای _واقعاً فرستادهشده_ را نام میبرند (مثلاً «output caps actually sent were: 16384 tokens, 8192 tokens») تا پیامِ گیجکنندهٔ «limit came from the provider, not this application» تکرار نشود.
+- **تستها و نتیجه:** تستِ سقفها **۵۰ Pass**، تستهای متمرکزِ Step 1/LLMC/UI **۱٬۶۲۱ Pass**، ruff تمیز. full-suite مجدداً **۱۲ failed, ۴٬۵۴۴ passed, ۶ skipped, ۱۵ errors** — دقیقاً همان baselineِ پیشین، همۀ شکستها در فایلهای بدونِ تغییر و محیطی (CLI help/lang، graph، SSL، `prompt_tokens_details`، روتیشنِ لاگِ ویندوز). فایلهای swaggerِ کاربر دستنخورده ماندند. کاوشِ زندهٔ gateway پذیرشِ سقفها را تأیید کرد؛ کاوشِ کاملِ زندهٔ plan بهعلتِ تأخیرِ زیادِ gateway (بیش از ۱۰ دقیقه) بهصورتِ جداگانه در پسزمینه دنبال میشود و جایگزینِ تستهای واحد نمیشود.
+- **مرجع:** `src/agents/test_case_generator/task_analysis.py:STAGED_MAX_OUTPUT_TOKENS`، `TaskAnalysisGenerator.__init__`، `_smaller_max_tokens`، `_limit_hint`؛ `tests/unit/test_case_generator/test_output_token_limits.py::TestTaskAnalysisOutputLimits`.
+
+### 2026-11-23 — تقسیمِ «برنامه‌ی تست‌کیس»ِ Step 1 به قسمت‌های کوچک (رفعِ 504/truncationِ gateway روی تسکِ بزرگ)
+
+- **لایه/فایل:** `src/agents/test_case_generator/task_analysis.py` (`PLAN_FACTS_PER_CHUNK=16`، `split_condensed_task_for_plan`، `_plan_part`، `merge_plans`، `_plan`) و تستِ جدید `tests/unit/test_case_generator/test_plan_chunking.py`.
+- **یافته:** ورودیِ قبلی (سقفِ صریحِ ۱۶٬۳۸۴ برای برنامه/گسترش) لازم بود اما کافی نبود. کاوشِ زنده روی همان تسکِ فشرده‌شده (۱۳۲٬۴۱۹ کاراکتر → ۳۰٬۱۲۸، ۲۰ part، ۵۸ حقیقت) نشان داد: «برنامه‌ی» کاملِ ۵۸حقیقتی با `max_tokens=16384` بعد از ~۳۰۰ ثانیه HTTP 504 گرفت؛ با `max_tokens=8192` هم بعد از ~۹۰۴ ثانیه HTTP 504 گرفت. یعنی مشکل فقط سقفِ توکن نبود؛ یک فراخوانیِ بزرگِ plan روی این gateway به‌طور بنیادی قابل‌اتکا نیست.
+- **تأثیر / تصمیمِ معماری:**
+  - (۱) **تقسیمِ قطعیِ برنامه:** وقتی تسکِ condensed بیش از `PLAN_FACTS_PER_CHUNK=16` حقیقت دارد، `_plan` آن را به چند part تقسیم می‌کند. هر part فقط همان حقایق را می‌گیرد؛ بخشِ `## Environment evidence (verbatim from the original task)` و `## Condensation metadata` در همه‌ی partها تکرار می‌شود تا `environment_decisions` همچنان بر اساسِ همان شاهدِ verbatim تولید شود. تسکِ کوچک/غیر-condensed همان مسیرِ قبلیِ تک‌فراخوانی را می‌گیرد.
+  - (۲) **ادغامِ قطعیِ planها:** `merge_plans` شناسه‌ی تست‌کیس‌ها را سراسری دوباره شماره می‌زند (`TC-001...`)، شناسه‌ی requirementها را per-part یکتا می‌کند (`R1-P1`...) و همه‌ی ارجاع‌ها را remap می‌کند: `requirement_refs`، `checks[].requirement_ref`، `dropped_test_cases.covered_by/requirement_refs`، `variables.source_test_case_id/consumers[].test_case_id`. requirement/clarification/variable تکراری به ترتیبِ first-seen حذف می‌شود؛ `environment_decisions` تکراری dedupe می‌شود و `test_case_ids`ی معادل در تصمیمِ مشترک ادغام می‌شود.
+  - (۳) **fail-closed حفظ شد:** هر part همچنان با همان اعتبارسنجیِ `validate_plan`/truncation بررسی می‌شود؛ پاسخِ بریده یا JSONِ نامعتبر نه ترمیم می‌شود، نه حدس زده می‌شود، نه partial plan پذیرفته می‌شود. Direct همچنان ۸٬۱۹۲ و staged cap همچنان ۱۶٬۳۸۴ است.
+  - (۴) **شواهد:** کاوشِ زندهٔ یک part (۱۶ حقیقت، ۴ part کل) با `max_tokens=16384` و `enable_thinking=False` به `finish_reason='stop'` رسید؛ `elapsed_s=222.41`, `content_chars=22748`, `requirements=16`, `test_cases=48`, بدون truncation. این نشان می‌دهد مشکلِ 504 با کوچک‌کردنِ واحدِ plan برطرف می‌شود.
+- **تستها و نتیجه:** `tests/unit/test_case_generator/test_plan_chunking.py` (۹ تست) اضافه شد؛ `uv run pytest -q --no-cov tests/unit/test_case_generator` → **1490 passed**. مجموعه‌ی گسترده‌تر `tests/unit/test_case_generator tests/unit/ui tests/unit/batch_testing` → **2341 passed, 1 skipped**. ruff روی فایل‌های تغییرکرده تمیز. `tests/unit/clients/test_llm_ssl_verify.py` خطای collectionِ پیشین/محیطیِ نامرتبط دارد (فایل تغییر نکرده). فایل‌های swaggerِ کاربر دست‌نخورده ماندند.
+- **مرجع:** `src/agents/test_case_generator/task_analysis.py:PLAN_FACTS_PER_CHUNK`، `split_condensed_task_for_plan`، `merge_plans`، `TaskAnalysisGenerator._plan/_plan_part`؛ `tests/unit/test_case_generator/test_plan_chunking.py`.
+
+### 2026-11-23 — تقسیمِ تطبیقیِ plan part روی gateway timeout (Step 1)
+
+- **لایه/فایل:** `src/agents/test_case_generator/task_analysis.py` (`PLAN_FACTS_PER_CHUNK=8`، `PLAN_MIN_FACTS_PER_CHUNK`، `_plan_fact_count`، `_split_plan_part_for_timeout`، `_plan_part_with_adaptive_split`، پاکسازی marker در `split_condensed_task_for_plan`، کلید dedupe در `_dedupe`/`validate_analysis`) و `tests/unit/test_case_generator/test_plan_chunking.py`.
+- **یافته:** پس از chunking اولیه، لاگ واقعی کاربر نشان داد `plan 1/4` (۵۰ حقیقت، ۴ part × ۱۶ حقیقت) با `max_tokens=16384` → HTTP 504، سپس retry داخلی `_chat` با `8192` → دوباره HTTP 504؛ چون `_plan` پس از timeoutِ دوباره هیچ split تطبیقی نداشت، کل Step 1 شکست خورد. یعنی chunking ثابت کافی نبود و باید روی timeout، part کوچک‌تر شود.
+- **تأثیر / تصمیمِ معماری:**
+  - (۱) **پیش‌فرض محافظه‌کارانه‌تر:** `PLAN_FACTS_PER_CHUNK` از 16 به **8** کاهش یافت.
+  - (۲) **Adaptive split on gateway timeout:** در `_plan`/`_plan_part_with_adaptive_split` صفِ پویا نگه داشته می‌شود. اگر `_plan_part` با `_is_gateway_timeout` شکست خورد و part قابل تقسیم است، همان part با `facts_per_chunk // 2` (تا `PLAN_MIN_FACTS_PER_CHUNK`) دوباره split می‌شود و subpartها جایگزین همان slot می‌شوند؛ سپس اجرا ادامه می‌یابد. اگر دیگر قابل تقسیم نباشد، خطای شفاف raise می‌شود. هیچ partial JSON/partial plan پذیرفته نمی‌شود.
+  - (۳) **Truncation همچنان fail-closed:** `finish_reason=length` وارد مسیر split-on-timeout نمی‌شود.
+  - (۴) **پاکسازی marker:** `split_condensed_task_for_plan` خط‌های `This is plan part N of M...` و `Cover ONLY the facts in this part;...` را از preamble حذف می‌کند تا re-split تمیز باشد.
+  - (۵) **درست‌بودن dedupe بعد از merge:** `validate_analysis` حالا `requirement_refs` را قبل از `_dedupe` از raw case به case می‌چسباند و `_dedupe` آن را در کلید می‌گیرد. این از حذفِ خاموشِ کیس‌های اجراییِ یکسان ولی با پوشش requirement متفاوت (که در merge chunked رایج است) جلوگیری می‌کند.
+- **تستها و نتیجه:** `test_plan_chunking.py` به **12 تست** رسید (۳ تست جدید برای adaptive timeout split و unsplittable timeout). `uv run pytest -q --no-cov tests/unit/test_case_generator` → **1493 passed**. ruff تمیز.
+- **مرجع:** `src/agents/test_case_generator/task_analysis.py:_plan`, `_split_plan_part_for_timeout`, `_plan_part_with_adaptive_split`, `split_condensed_task_for_plan`, `validate_analysis`, `_dedupe`.
+
+### 2026-11-23 — Step 3 Scenario Analysis truncation on large runs (240 TCs)
+
+- **لایه/فایل:** `src/agents/test_case_generator/scenario_analysis.py`، `tests/unit/test_case_generator/test_scenario_analysis.py`.
+- **یافته/لاگ واقعی:** در اجرای 240 تست‌کیس، Step 3 در یک فراخوانی کامل با `prompt_tokens=178898, completion_tokens=8192, reasoning_tokens=8192, max_tokens=8192, finish_reason='length', content_chars=0` بریده شد؛ retry فشرده هم `reasoning_tokens=7482, content_chars=1883, finish_reason='length'` داد و خطای صریح «compact Scenario Analysis retry also reached the output token limit...» تولید شد. هیچ JSON نیمه‌کاره ترمیم/پذیرفته نشده بود.
+- **علت:** thinking فعال بود و بودجه خروجی را می‌بلعید؛ هم‌زمان ورودی/خروجی 240 کیس در یک فراخوانی بیش از بودجه قابل‌اتکای مدل بود. Step 3 فقط یک compact retry داشت و batching/chunking نداشت.
+- **راه‌حل (عمومی، fail-closed):**
+  - (۱) **غیرفعال‌سازی thinking:** `SCENARIO_ANALYSIS_ENABLE_THINKING=False` و پاس‌دادن `enable_thinking` در همه‌ی فراخوانی‌های Step 3 از مسیر `LLMClient.chat`.
+  - (۲) **سقف مرحله‌ای:** برای `max_tokens` پیش‌فرض، تلاش مرحله‌ای `[SCENARIO_STAGED_MAX_OUTPUT_TOKENS=16384, LLM_MAX_OUTPUT_TOKENS]`؛ سپس یک compact retry روی آخرین سقف. اگر `max_tokens` صریح داده شده باشد، همان رفتار قبلیِ یک‌بار retry حفظ می‌شود.
+  - (۳) **Batching/Chunking تطبیقی:** `split_test_cases_for_scenario` کیس‌ها را به batchهای `SCENARIO_BATCH_SIZE=30` تقسیم می‌کند. هر batch prompt فقط جزئیات کیس‌های batch (و mapping/operation مرتبط) را می‌گیرد، به‌همراه ایندکس فشرده‌ی همه‌ی IDها برای ارجاع cross-batch. اعتبارسنجی هر batch با context کامل `test_cases/step2` انجام می‌شود و stub execution_order برای IDهای خارج از batch فقط در validation استفاده می‌شود (در خروجی merge وارد نمی‌شود). نتایج به‌صورت قطعی merge می‌شوند (`_merge_scenario_results`): renumber سناریو، dedupe dependency/clarification/design، ساخت execution_order پایدار با topo-sort روی depends_on + data-dependency edges، و در پایان یک `validate_scenario_payload` سراسری برای گرفتن cycle/conflict بین batchها.
+  - (۴) **Adaptive split on truncation:** اگر batch بعد از compact retry هم token-limit بخورد و قابل تقسیم باشد، به دو sub-batch شکسته می‌شود؛ خطاهای دیگر fail-closed باقی می‌مانند. هیچ partial JSON repair وجود ندارد.
+- **تست‌ها/تأیید:** `tests/unit/test_case_generator/test_scenario_analysis.py` → **88 passed** (شامل به‌روزرسانی تست‌های truncation برای `max_tokens` صریح و دو تست جدید batching/enable_thinking). `uv run ruff check ...` تمیز. `uv run pytest -q --no-cov tests/unit/test_case_generator` → **1495 passed**.
+- **نکته عملیاتی:** کاربر باید Streamlit را restart کند و Step 3 را دوباره اجرا کند؛ در صورت شکست جدید، لاگ‌های `batch/batches`, `finish_reason`, `completion_tokens`, `reasoning_tokens`, `max_tokens`, `content_chars` و متن خطا لازم است.
+
+### 2026-11-24 — Step 1 plan validation: implementation-only requirement refs downgraded to warning
+
+- **لایه/فایل:** `src/agents/test_case_generator/task_analysis.py` (`_case_traceability`, `_apply_traceability`), `tests/unit/test_case_generator/test_requirement_traceability.py`.
+- **علامت/لاگ:** Step 1 با خطای `LLM output does not match the required test case plan format: test case 'TC-001' ... traced only to implementation requirement(s) R1 ...` شکست می‌خورد وقتی مدل همهٔ `requirement_refs` یک کیس را فقط به requirementهایی با `kind=implementation` وصل می‌کرد.
+- **علت:** اعتبارسنجی `_case_traceability` این حالت را خطای سخت می‌گرفت. در عمل LLM گاهی requirement را اشتباه طبقه‌بندی می‌کند یا فقط requirement پیاده‌سازی تولید می‌کند؛ شکست سخت کل Step 1 پرهزینه و غیرضروری است.
+- **راه‌حل:** این حالت به `traceability_warnings` تبدیل شد (نه خطای سخت). `requirement_refs` روی کیس حفظ می‌شود تا ردیابی از بین نرود؛ پیام همان متن قبلی را به‌عنوان warning ثبت می‌کند. اعتبارسنجی‌های دیگر (unknown ref، schema checks/input_intent، dropped coverage) بدون تغییر fail-closed باقی ماندند.
+- **تأیید:** `uv run ruff check src/agents/test_case_generator/task_analysis.py` pass؛ `tests/unit/test_case_generator/test_requirement_traceability.py` → **17 passed**؛ `uv run pytest -q --no-cov tests/unit/test_case_generator` → **1495 passed**.
+
+### 2026-11-24 — Step 2 API mapping: tolerant clarifications parsing
+
+- **لایه/فایل:** `src/agents/test_case_generator/api_mapping.py` (`_string_list`).
+- **علامت/لاگ:** Run All در Step 2 (Swagger Analysis & API Mapping) با خطای `LLM output does not match the required Step 2 mapping format: clarifications[0..5]: must be a string.` شکست خورد؛ `Mapping failed for test cases 111-120 of 149 (batch 12 of 15, batch size 10)`. پاسخ batch شامل `content_chars=6922` بود ولی آیتم‌های `clarifications` به‌جای string، object بودند.
+- **علت:** `_string_list` فقط `str` قبول می‌کرد و هر نوع دیگر را خطای سخت می‌گرفت؛ drift فرمت LLM در فیلد clarifications کل batch را fail می‌کرد.
+- **راه‌حل:** `_string_list` حالا برای آیتم‌های dict ابتدا کلیدهای متنی رایج (`clarification/question/text/message/reason/issue/description/detail`) را استخراج می‌کند و در غیر این صورت `json.dumps(..., ensure_ascii=False, separators=(",", ":"))` می‌سازد؛ برای int/float/bool هم `str()` برمی‌گرداند. stringهای خالی بعد از trim حذف می‌شوند؛ نوع‌های غیرقابل‌تبدیل همچنان خطا می‌دهند.
+- **تأیید:** `uv run ruff check src/agents/test_case_generator/api_mapping.py` pass؛ `tests/unit/test_case_generator/test_api_mapping.py` → **57 passed**؛ `uv run pytest -q --no-cov tests/unit/test_case_generator` → **1495 passed**.
+
+### 2026-11-24 — Step 4 environment conflict flood (normal/vdi) and host selection rule
+
+- **لایه/فایل:** `src/agents/test_case_generator/host_selection.py` (`_actionable_envs`, `_select`, `resolve_hosts`), `tests/unit/test_case_generator/test_host_selection.py`, `tests/unit/test_case_generator/test_host_propagation.py`, `src/agents/test_case_generator/prompts/step1_task_analysis.md`, `src/agents/test_case_generator/prompts/step1_task_plan.md`.
+- **علامت/لاگ:** Run All در Step 4 با `No test case could be turned into a Postman request` fail شد؛ تعداد زیادی `Environment conflict: Conflicting service/task-wide environment statements (normal, vdi)...` و `Rejected environment statement(s)... may apply...` و همچنین چند `Step 2 did not resolve an API...` گزارش شد.
+- **قاعدهٔ کاربر:** اگر در تسک چیزی گفته نشده، پیش‌فرض `base_url` است؛ فقط وقتی VDI صریح گفته شده `base_url_vdi` استفاده شود.
+- **علت:** Step 1 (به‌خصوص در planهای chunked) تصمیم‌های محیطی متناقض/تکراری زیاد تولید می‌کرد (normal و vdi). `host_selection` هر ترکیب normal/vdi هم‌سطح را CONFLICT می‌گرفت و هر تصمیم ردشدهٔ VDI/نامشخص را blocking NEEDS_REVIEW می‌کرد؛ تصمیم‌های ردشدهٔ بدون شاهدِ قابل‌مکان‌یابی (EVIDENCE_NOT_FOUND/AMBIGUOUS/MISSING_EVIDENCE) هم همهٔ تست‌ها را بلوکه می‌کردند.
+- **راه‌حل:** در `host_selection` محیطِ normal معادل پیش‌فرض گرفته می‌شود و فقط VDI کنشی است؛ VDI صریح بر normal مقدم می‌شود و conflictهای normal/vdi حذف می‌شوند. تصمیم‌های ردشدهٔ normal یا بدون شاهدِ مکان‌یابی‌شده برای host selection blocking نیستند (warning) چون «VDI صریحِ تأییدشده» محسوب نمی‌شوند؛ تصمیم ردشدهٔ VDI با شاهدِ مکان‌یابی‌شده همچنان NEEDS_REVIEW می‌ماند. پرامپت‌های Step 1 هم به «فقط VDI صریح را emit کن؛ normal/default را emit نکن» محدود شدند.
+- **تأیید:** `uv run ruff check src/agents/test_case_generator/host_selection.py tests/unit/test_case_generator/test_host_selection.py tests/unit/test_case_generator/test_host_propagation.py` pass؛ `test_host_selection.py + test_environment_decisions.py` → **94 passed**؛ `test_host_propagation.py` → **20 passed**؛ `uv run pytest -q --no-cov tests/unit/test_case_generator` → **1495 passed**.
+
+_(پایان ورودیهای ثبتشده؛ ورودی بعدی را در همینجا اضافه کنید.)_

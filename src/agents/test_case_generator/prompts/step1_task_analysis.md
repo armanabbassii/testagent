@@ -467,7 +467,11 @@ top-level "dropped_test_cases" array:
 
 Dropping a test case must never lose requirement coverage: every requirement
 in "requirement_refs" of a dropped test case must still be referenced by a
-kept test case.
+kept test case. If you cannot point to kept test cases that cover every one of
+those requirements, DO NOT drop the case — generate it instead and return
+"dropped_test_cases": []. The validator rejects any dropped case whose
+requirements are not traced to a kept case, so an uncertain entry fails the
+whole step. When in doubt, keep the case.
 
 ==================================================
 ENVIRONMENT DECISIONS
@@ -495,12 +499,18 @@ For each such sentence add one entry to "environment_decisions":
 - "source_type": "description", "comment" or "attachment" — where the sentence
   appears. "source_reference": the comment heading (for example "Comment 3")
   or the attachment file name; "" for the description.
-- "scope": "task" when the sentence applies to the whole task; "service" when
-  it applies to a specific service. For "service", give "service" with
-  "method" and "path" when the task states them (otherwise
-  "Unknown - requires API mapping") and "name" as the task calls the service;
-  add "test_case_ids" for the test cases of that service when you know them.
-- "environment": "vdi" or "normal".
+- "scope": "task" ONLY when the sentence explicitly applies to the whole task
+  or project (for example "all services in this task", "every endpoint", "the
+  whole project"). Use "service" whenever the statement is tied to a named
+  service, endpoint, feature, page, report, flow or test case — even when the
+  sentence itself is short and repeats no name. Decide the subject from the
+  surrounding sentences of the same source; do not promote a sentence to
+  "task" merely because its own wording contains no service name. For
+  "service", give "service" with "method" and "path" when the task states them
+  (otherwise "Unknown - requires API mapping") and "name" as the task calls the
+  service; add "test_case_ids" for the test cases of that service when you know
+  them.
+- "environment": "vdi". Only emit a decision when the task explicitly states VDI; normal/non-VDI is the default (base_url) and must NOT be emitted.
 
 Rules:
 
@@ -508,7 +518,14 @@ Rules:
   document or anything that is not an explicit statement.
 - If the task states nothing about the environment, return
   "environment_decisions": [].
-- If two sentences disagree, list both. Do not choose between them.
+- If two sentences disagree, list both. Do not choose between them. A
+  service-scope statement and a task-scope statement are not automatically a
+  contradiction: keep each with its own scope and let the later host resolution
+  decide.
+- When the task text contains an "Environment evidence" section, its
+  "Context before" / "Context after" lines are the surrounding sentences from
+  the same source and exist only to determine scope. Quote only the sentence
+  printed on the bullet line as "evidence".
 - These entries do not change the test cases; generate the test cases exactly
   as the other sections describe.
 

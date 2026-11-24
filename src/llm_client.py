@@ -37,7 +37,10 @@ class LLMResponse(str):
         prompt_tokens     : توکن‌های ورودی (اگر ارائه‌دهنده گزارش کند)
         completion_tokens : توکن‌های خروجیِ تولیدشده
         total_tokens      : جمعِ توکن‌های گزارش‌شده (اگر ارائه‌دهنده بدهد)
-        cached_tokens     : توکن‌های ورودیِ کش‌شده (اگر گزارش شود)
+        cached_tokens     : توکنهای ورودی کششده (اگر گزارش شود)
+        reasoning_tokens  : توکنهای استدلال (اگر ارائهدهنده گزارش کند) — وقتی تمام
+                            بودجهی خروجی صرف استدلال شود، ``content`` خالی میماند
+                            و ``finish_reason='length'`` میشود
         max_tokens        : سقفی که خودمان در درخواست فرستادیم
         response_id       : شناسه‌ی پاسخِ ارائه‌دهنده (``ChatCompletion.id``) برای
                             ردیابی — ``""`` اگر گزارش نشود
@@ -48,6 +51,7 @@ class LLMResponse(str):
     completion_tokens: int | None
     total_tokens: int | None
     cached_tokens: int | None
+    reasoning_tokens: int | None
     max_tokens: int | None
     response_id: str
 
@@ -60,6 +64,7 @@ class LLMResponse(str):
         completion_tokens: int | None = None,
         total_tokens: int | None = None,
         cached_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
         max_tokens: int | None = None,
         response_id: str = "",
     ) -> "LLMResponse":
@@ -69,6 +74,7 @@ class LLMResponse(str):
         response.completion_tokens = completion_tokens
         response.total_tokens = total_tokens
         response.cached_tokens = cached_tokens
+        response.reasoning_tokens = reasoning_tokens
         response.max_tokens = max_tokens
         response.response_id = response_id or ""
         return response
@@ -130,6 +136,7 @@ def _to_response(response: object, max_tokens: int | None) -> LLMResponse:
     usage = getattr(response, "usage", None)
     finish_reason = getattr(choice, "finish_reason", None)
     prompt_details = getattr(usage, "prompt_tokens_details", None)
+    completion_details = getattr(usage, "completion_tokens_details", None)
     response_id = getattr(response, "id", None)
     return LLMResponse(
         content,
@@ -139,6 +146,7 @@ def _to_response(response: object, max_tokens: int | None) -> LLMResponse:
         completion_tokens=getattr(usage, "completion_tokens", None),
         total_tokens=getattr(usage, "total_tokens", None),
         cached_tokens=getattr(prompt_details, "cached_tokens", None),
+        reasoning_tokens=getattr(completion_details, "reasoning_tokens", None),
         max_tokens=max_tokens,
         response_id=response_id if isinstance(response_id, str) else "",
     )
@@ -168,6 +176,7 @@ def _log_response(response: LLMResponse, *, model: str, agent_name: str) -> None
         prompt_tokens=response.prompt_tokens,
         completion_tokens=response.completion_tokens,
         total_tokens=response.total_tokens,
+        reasoning_tokens=response.reasoning_tokens,
         max_tokens=response.max_tokens,
         content_chars=len(response),
     )
@@ -274,6 +283,27 @@ def _attach_attempt_hooks(http_client: object, agent_name: str, max_attempts: in
     }
 
 
+def _reasoning_control(enable_thinking: bool | None) -> dict[str, object]:
+    """پارامترِ اختیاریِ ارائهدهنده برای خاموش کردنِ استدلالِ پنهان.
+
+    برخی gatewayهای OpenAI-compatible (از جمله gatewayای که Step 1 با آن تست شد)
+    وقتی شواهدِ کافی برای استدلالِ طولانی دارند، تمامِ بودجهی خروجی را صرفِ
+    ``reasoning_tokens`` میکنند و ``content`` خالی میماند. تنها کلیدی که در
+    بدنهی درخواست آن gateway واقعاً این رفتار را عوض میکند، کلیدِ سطحِ بالای
+    ``enable_thinking`` است. ``reasoning_effort``، ``reasoning.effort``،
+    ``thinking.type`` و ``chat_template_kwargs.enable_thinking`` آزموده شدند و
+    هیچکدام اثری نداشتند.
+
+    پیشفرضِ ``None`` یعنی هیچ کلیدی فرستاده نمیشود — رفتارِ تمامِ فراخوانهای
+    موجود (و providerهایی که این کلید را نمیشناسند) دقیقاً همان قبل است.
+    """
+    if enable_thinking is None:
+        return {}
+    if not isinstance(enable_thinking, bool):
+        raise ValueError("enable_thinking must be a boolean or None.")
+    return {"extra_body": {"enable_thinking": enable_thinking}}
+
+
 def _token_limit(max_tokens: int | None) -> dict[str, int]:
     """پارامترِ سقفِ توکن برای درخواست.
 
@@ -337,11 +367,11 @@ def _actionable_html_error(exc: APIStatusError) -> APIStatusError | None:
     message = (
         f"LLM endpoint returned HTTP {exc.status_code} with content-type 'text/html' "
         f"for {method} {_redacted_url(str(response.url))}{suffix}. "
-        "The endpoint answered with an HTML page instead of an OpenAI-compatible "
-        "JSON response for this route. The OpenAI SDK appends '/chat/completions' "
-        "to LLM_BASE_URL, and this client passes the configured base URL through "
-        "unchanged; the remote service's routing/API contract for this path is "
-        "the remaining unknown. No URL was modified automatically. "
+        "An HTML error page here — especially HTTP 504 — is the upstream "
+        "gateway/proxy timing out, not a routing mistake in this client and not "
+        "an OpenAI-compatible JSON error. The OpenAI SDK appends "
+        "'/chat/completions' to LLM_BASE_URL, which is passed through unchanged; "
+        "no URL was modified automatically. "
         f"The original HTML body ({body_length} characters) was omitted."
     )
 
@@ -352,24 +382,44 @@ def _actionable_html_error(exc: APIStatusError) -> APIStatusError | None:
 
 
 class LLMClient:
-    def __init__(self, user_id: str, agent_name: str, *, max_retries: int | None = None) -> None:
+    def __init__(
+        self,
+        user_id: str,
+        agent_name: str,
+        *,
+        max_retries: int | None = None,
+        disable_timeout: bool = False,
+    ) -> None:
         """``max_retries=None`` (پیش‌فرض) یعنی همان پیش‌فرضِ SDK (۲ retry) — هیچ
         کلیدی به OpenAI داده نمی‌شود، پس رفتارِ همه‌ی فراخوان‌های موجود عوض نمی‌شود.
         عدد (مثلاً ۰ برای Task Analysis) فقط retryِ همین کلاینت را تعیین می‌کند؛
-        timeout دست نمی‌خورد.
+        timeout پیشفرض است و تنها با `disable_timeout=True` عوض میشود.
+
+        ``disable_timeout=True`` یعنی ``timeout=None`` به OpenAI داده شود تا
+        هیچ timeoutای از سمت پروژه (SDK/httpx) روی درخواست اعمال نشود. این فقط
+        برای Step 1 است تا تسکهای خیلی بزرگ توسط سقف 600 ثانیهای SDK قطع
+        نشوند؛ timeout هرگاه لازم باشد توسط ارائهدهنده/ gateway اعمال و گزارش
+        میشود. پیشفرض ``False`` است تا بقیه قدمها همان رفتار قبل را داشته باشند.
         """
         if max_retries is not None and (
             isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0
         ):
             raise ValueError("max_retries must be a non-negative integer or None.")
+        if not isinstance(disable_timeout, bool):
+            raise ValueError("disable_timeout must be a boolean.")
         http_client = _make_http_client(user_id, verify=LLM_SSL_VERIFY)
+        openai_kwargs: dict[str, object] = {}
+        if max_retries is not None:
+            openai_kwargs["max_retries"] = max_retries
+        if disable_timeout:
+            openai_kwargs["timeout"] = None
         self._client = OpenAI(
             base_url=LLM_BASE_URL,
             api_key=LLM_API_KEY,
             http_client=http_client,
-            **({} if max_retries is None else {"max_retries": max_retries}),
+            **openai_kwargs,
         )
-        # فقط مشاهده: timeout و هدرها دست نمی‌خورند.
+        # فقط مشاهده: هدرها دست نمی‌خورند؛ timeout توسط disable_timeout تعیین شد.
         max_retries = getattr(self._client, "max_retries", None)
         _attach_attempt_hooks(
             http_client,
@@ -394,7 +444,14 @@ class LLMClient:
                 raise
             raise improved from exc
 
-    def chat(self, user_message: str, system_prompt: str = "You are a helpful assistant.", temperature: float = 0.7, max_tokens: int | None = 1024) -> LLMResponse:
+    def chat(
+        self,
+        user_message: str,
+        system_prompt: str = "You are a helpful assistant.",
+        temperature: float = 0.7,
+        max_tokens: int | None = 1024,
+        enable_thinking: bool | None = None,
+    ) -> LLMResponse:
         """یک پیام ساده به مدل می‌فرستد و پاسخ متنی برمی‌گرداند.
 
         خروجی از نوعِ ``LLMResponse`` است که خودش یک ``str`` است؛ پس قراردادِ
@@ -410,13 +467,28 @@ class LLMClient:
         ``max_tokens=None`` (فقط وقتی صریحاً داده شود) یعنی کلیدِ ``max_tokens``
         از درخواست حذف می‌شود و سقفِ پیش‌فرضِ ارائه‌دهنده اعمال می‌شود؛ فراخوانی
         بدونِ این آرگومان همچنان ۱۰۲۴ می‌فرستد.
+
+        ``enable_thinking=False`` (explicit only) sends the provider-level
+        ``enable_thinking`` key so the gateway spends its output budget on
+        ``content`` instead of hidden reasoning. ``None`` adds no key at all.
         """
 
         if obs.enabled:
-            return self._chat_observed(user_message, system_prompt, temperature, max_tokens)
-        return self._chat_raw(user_message, system_prompt, temperature, max_tokens)
+            return self._chat_observed(
+                user_message, system_prompt, temperature, max_tokens, enable_thinking
+            )
+        return self._chat_raw(
+            user_message, system_prompt, temperature, max_tokens, enable_thinking
+        )
 
-    def _chat_raw(self, user_message, system_prompt, temperature, max_tokens) -> LLMResponse:
+    def _chat_raw(
+        self,
+        user_message,
+        system_prompt,
+        temperature,
+        max_tokens,
+        enable_thinking: bool | None = None,
+    ) -> LLMResponse:
         response = self._create_completion(
             model=self.model,
             messages=[
@@ -425,19 +497,31 @@ class LLMClient:
             ],
             temperature=temperature,
             **_token_limit(max_tokens),
+            **_reasoning_control(enable_thinking),
         )
         parsed = _to_response(response, max_tokens)
         report_usage(parsed)
         _log_response(parsed, model=self.model, agent_name=self.agent_name)
         return parsed
 
-    def _chat_observed(self, user_message, system_prompt, temperature, max_tokens) -> LLMResponse:
+    def _chat_observed(
+        self,
+        user_message,
+        system_prompt,
+        temperature,
+        max_tokens,
+        enable_thinking: bool | None = None,
+    ) -> LLMResponse:
 
         with obs.observation(
             name=f"{self.agent_name}-chat",
             model=self.model,
             input={"system": system_prompt, "user": user_message},
-            model_parameters={"temperature": temperature, **_token_limit(max_tokens)},
+            model_parameters={
+                "temperature": temperature,
+                **_token_limit(max_tokens),
+                **({"enable_thinking": enable_thinking} if enable_thinking is not None else {}),
+            },
         ) as gen:
             response = self._create_completion(
                 model=self.model,
@@ -447,6 +531,7 @@ class LLMClient:
                 ],
                 temperature=temperature,
                 **_token_limit(max_tokens),
+                **_reasoning_control(enable_thinking),
             )
             content = _to_response(response, max_tokens)
             report_usage(content)

@@ -9,6 +9,7 @@
 
 | سند | توضیح |
 |-----|-------|
+| [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md) | **کانتکست جامع پروژه** — مرجع متمرکز ساختار و نحوه عملکرد تمام قسمت‌ها؛ یافته‌های جدید به انتهای آن اضافه می‌شوند |
 | [requirements.md](requirements.md) | نیازمندی‌ها و حداقل‌های پروژه |
 | [installation.md](installation.md) | نصب و راه‌اندازی |
 | [how-to/new-agent.md](how-to/new-agent.md) | ایجاد ایجنت جدید |

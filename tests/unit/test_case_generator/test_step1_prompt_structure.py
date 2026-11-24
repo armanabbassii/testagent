@@ -106,6 +106,43 @@ class TestNoRuleWasLost:
         assert "CURRENT STEP: TEST CASE DETAILS" in details
         assert "Return exactly ONE detail object for EVERY planned test case." in details
 
+    def test_environment_scope_classification_is_explicit_in_both_prompts(self):
+        direct = _section(_system("direct"), "ENVIRONMENT DECISIONS")
+        plan = _section(_system("plan"), "ENVIRONMENT DECISIONS")
+        for section in (direct, plan):
+            assert "ONLY" in section
+            assert "surrounding sentences" in section
+            assert "not automatically a" in section
+        assert "Context before" in direct
+        assert "bullet-line sentence" in plan
+
+    def test_the_plan_prompt_stays_compact(self):
+        """A large plan prompt made the model spend its whole output budget reasoning."""
+        assert len(_system("plan")) < 10_000
+
+    def test_the_plan_output_skeleton_is_compact(self):
+        block = _section(_system("plan"), "OUTPUT FORMAT")
+        skeleton = block[block.index("{") : block.index("Do not add other top-level fields")]
+        data = json.loads(skeleton.strip())
+        assert list(data) == [
+            "task_summary",
+            "requirements",
+            "test_cases",
+            "clarifications",
+            "variables",
+            "environment_decisions",
+        ]
+        assert list(data["requirements"][0]) == ["id", "text", "kind"]
+        assert list(data["test_cases"][0]) == [
+            "id",
+            "title",
+            "type",
+            "priority",
+            "related_service",
+            "auth_intent",
+            "requirement_refs",
+        ]
+
 
 class TestOutputContractIsUnchanged:
     def test_direct_output_skeleton_keys(self):

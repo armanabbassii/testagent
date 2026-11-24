@@ -75,7 +75,10 @@ class _TaskAnalysisLLM:
     def __init__(self, **kwargs) -> None:
         pass
 
-    def chat(self, *, user_message, system_prompt, temperature, max_tokens):
+    def chat(
+        self, *, user_message, system_prompt, temperature, max_tokens,
+        enable_thinking=None,
+    ):
         from_jira = "## Comments (1, oldest first)" in user_message
         payload = {
             "task_summary": "Voucher management.",

@@ -5,10 +5,10 @@
     * هر فراخوانیِ Task Analysis برچسبِ درستِ مرحله را دارد (direct، plan، expand i/n)؛
     * اندازه‌ی ورودی (کاراکتر و بایتِ UTF-8) درست اندازه‌گیری می‌شود؛
     * پاسخِ موفق زمان و usage را ثبت می‌کند و پاسخِ بریده truncated است؛
-    * HTTP 504 مرحله، زمان، کد و request id را پیش از پرتاب ثبت می‌کند و خودِ همان
-      خطا بدونِ تغییر بالا می‌رود؛
+    * HTTP 504 یکبار با سقفِ خروجیِ کوچکتر retry میشود؛ مرحله، زمان، کد و
+      request id پیش از پرتاب ثبت میشود و مرحله به پیامِ خطای نهایی میآید؛
     * هیچ متنِ پرامپت، Jira، پیوست، نامِ فایل یا کلیدِ API در لاگ نمی‌آید؛
-    * رفتارِ retryِ SDK (۳ تلاش) و نتیجه‌ی تولید عوض نشده است.
+    * رفتارِ retryِ SDK (۳ تلاش برای سایر عوامل) و نتیجهٔ تولید عوض نشده است.
 
 هیچ فراخوانیِ واقعیِ LLM انجام نمی‌شود: یا LLMClient ماک است یا OpenAI SDKِ واقعی
 با ``httpx.MockTransport``.
@@ -54,6 +54,7 @@ _PATCH = "src.agents.test_case_generator.task_analysis.LLMClient"
 SENT = "درخواستِ LLMِ تحلیلِ تسک ارسال می‌شود"
 RECEIVED = "پاسخِ LLMِ تحلیلِ تسک دریافت شد"
 FAILED = "درخواستِ LLMِ تحلیلِ تسک شکست خورد"
+RETRY_FAILED = "Step 1 LLM retry also failed after gateway timeout"
 COMPOSITION = "ترکیبِ ورودیِ تحلیلِ تسک"
 ATTEMPT_STARTED = "تلاشِ HTTPِ LLM شروع شد"
 ATTEMPT_ANSWERED = "تلاشِ HTTPِ LLM پاسخ گرفت"
@@ -139,6 +140,8 @@ class TestStageIdentifiers:
     def test_stage_label_format(self):
         assert diag.stage_label("direct") == "direct"
         assert diag.stage_label("expand", 2, 5) == "expand 2/5"
+        assert diag.DIAG_STAGE_CONDENSE == "condense"
+        assert diag.stage_label(diag.DIAG_STAGE_CONDENSE, 1, 3) == "condense 1/3"
 
 
 # ── اندازه‌ی ورودی ───────────────────────────────────────────────────────────
@@ -257,7 +260,7 @@ def _gateway_timeout(request_id: str = "rid-504") -> openai.InternalServerError:
 
 
 class TestGatewayTimeout:
-    def test_direct_504_is_logged_with_stage_and_elapsed_before_propagating(self, logs):
+    def test_a_504_is_retried_with_stage_logged_and_then_propagates(self, logs):
         config, handler = logs
         error = _gateway_timeout()
         with patch(_PATCH) as cls:
@@ -265,13 +268,17 @@ class TestGatewayTimeout:
             with pytest.raises(openai.InternalServerError) as caught:
                 _generator(config).generate("Add vouchers", user_id="u")
 
-        assert caught.value is error  # همان شیء، بدونِ wrap
-        (failed,) = handler.named(FAILED)
-        assert failed["stage"] == "direct"
-        assert isinstance(failed["elapsed_s"], float) and failed["elapsed_s"] >= 0
-        assert failed["error_type"] == "InternalServerError"
-        assert failed["http_status"] == 504
-        assert failed["request_id"] == "rid-504"
+        # همان شیء بالا میرود؛ فقط مرحله به پیامش اضافه میشود.
+        assert caught.value is error
+        assert "Step 1 LLM call [direct]" in str(caught.value)
+        # Direct و سپس plan هر دو پس از یک retry شکست میخورند.
+        failed = handler.named(RETRY_FAILED)
+        assert [entry["stage"] for entry in failed] == ["direct", "plan"]
+        first = failed[0]
+        assert isinstance(first["elapsed_s"], float) and first["elapsed_s"] >= 0
+        assert first["error_type"] == "InternalServerError"
+        assert first["http_status"] == 504
+        assert first["request_id"] == "rid-504"
         assert handler.named(RECEIVED) == []
         assert "SECRET" not in handler.dump()
 
@@ -284,7 +291,7 @@ class TestGatewayTimeout:
         def chat(**kwargs):
             if _stage(kwargs) == "details":
                 batch_calls.append(1)
-                if len(batch_calls) == 2:
+                if len(batch_calls) >= 2:  # تلاشِ اصلی و retry هر دو شکست میخورند
                     raise error
             return respond(**kwargs)
 
@@ -294,7 +301,7 @@ class TestGatewayTimeout:
                 _generator(config).generate("Add vouchers", user_id="u")
 
         assert caught.value is error
-        (failed,) = handler.named(FAILED)
+        (failed,) = handler.named(RETRY_FAILED)
         assert _where(failed) == ("expand", 2, 3)
         assert failed["http_status"] == 504
 
@@ -312,7 +319,7 @@ class TestGatewayTimeout:
             with pytest.raises(openai.InternalServerError):
                 _generator(config).generate("Add vouchers", user_id="u")
 
-        (failed,) = handler.named(FAILED)
+        (failed,) = handler.named(RETRY_FAILED)
         assert _where(failed) == ("plan", None, None)
 
     def test_error_metadata_without_a_request(self):
@@ -450,21 +457,29 @@ class TestPrivacy:
 
 
 class TestRetryBehaviour:
-    def test_task_analysis_makes_exactly_one_attempt_after_a_504(self, logs, wire):
+    def test_task_analysis_retries_once_at_application_level_after_a_504(
+        self, logs, wire
+    ):
         config, handler = logs
-        wire.failures_before_success = 1  # تلاشِ دوم موفق می‌شد — ولی انجام نمی‌شود
-        with pytest.raises(openai.InternalServerError):
-            _generator(config).generate("Add vouchers", user_id="u")
+        wire.failures_before_success = 1  # تلاشِ دوم (با سقفِ کوچکتر) موفق میشود
+        result = _generator(config).generate("Add vouchers", user_id="u")
 
-        assert [r.headers["x-stainless-retry-count"] for r in wire.requests] == ["0"]
+        assert result is not None
+        # retryِ ما در سطحِ برنامه است، نه SDK: هر دو درخواست شمارهٔ ۰ دارند.
+        assert [r.headers["x-stainless-retry-count"] for r in wire.requests] == ["0", "0"]
+        tokens = [json.loads(r.content).get("max_tokens") for r in wire.requests]
+        assert tokens == [8192, 4096]
         started = handler.named(ATTEMPT_STARTED)
-        answered = handler.named(ATTEMPT_ANSWERED)
         assert [(e["stage"], e["attempt"], e["max_attempts"]) for e in started] == [
-            ("direct", 1, 1)
+            ("direct", 1, 1),
+            ("direct", 1, 1),
         ]
-        assert [(e["attempt"], e["http_status"]) for e in answered] == [(1, 504)]
-        (failed,) = handler.named(FAILED)
-        assert failed["stage"] == "direct" and failed["http_status"] == 504
+        answered = handler.named(ATTEMPT_ANSWERED)
+        assert [(e["attempt"], e["http_status"]) for e in answered] == [
+            (1, 504),
+            (1, 200),
+        ]
+        assert handler.named(RETRY_FAILED) == []
 
     def test_the_504_reaches_the_existing_ui_error_path(self, wire):
         import ui.pipeline as pipeline
@@ -474,7 +489,12 @@ class TestRetryBehaviour:
 
         assert result is None
         assert error.startswith("Task analysis failed: InternalServerError")
-        assert len(wire.requests) == 1
+        # Direct + retry، سپس fallback به plan + retry — چهار درخواست در کل.
+        assert len(wire.requests) == 4
+        tokens = [json.loads(r.content).get("max_tokens") for r in wire.requests]
+        assert tokens[0] == 8192 and tokens[1] == 4096
+        # مرحلهٔ شکستِ نهایی در پیام میآید تا کاربر بداند کجای Step 1 timeout شد.
+        assert "Step 1 LLM call [plan]" in error
 
     def test_other_agents_keep_the_sdk_default_of_three_attempts(self, wire):
         wire.always_fail = True
@@ -496,6 +516,43 @@ class TestRetryBehaviour:
                 if "max_retries" in call and path.name != "task_analysis.py":
                     offenders.append(str(path))
         assert offenders == []
+
+    def test_only_task_analysis_uses_disable_timeout(self):
+        import pathlib
+        import re
+
+        offenders = []
+        for path in pathlib.Path("src").rglob("*.py"):
+            text = path.read_text(encoding="utf-8")
+            for call in re.findall(r"LLMClient\(([^)]*)\)", text):
+                if "disable_timeout" in call and path.name != "task_analysis.py":
+                    offenders.append(str(path))
+        assert offenders == []
+
+    def test_the_sdk_timeout_is_untouched_unless_step1_disables_it(self, wire):
+        default = LLMClient(user_id="u", agent_name="scenario_analysis")
+        retries_only = LLMClient(user_id="u", agent_name="task_analysis", max_retries=0)
+        no_timeout = LLMClient(
+            user_id="u", agent_name="task_analysis", max_retries=0, disable_timeout=True
+        )
+        assert default._client.max_retries == 2
+        assert retries_only._client.max_retries == 0
+        assert no_timeout._client.max_retries == 0
+        assert default._client.timeout == retries_only._client.timeout == openai.DEFAULT_TIMEOUT
+        assert no_timeout._client.timeout is None
+
+    def test_step1_sends_no_httpx_timeout_to_the_provider(self, logs, wire):
+        config, _ = logs
+        _generator(config).generate("Add vouchers", user_id="u")
+
+        assert wire.requests
+        for request in wire.requests:
+            assert request.extensions["timeout"] == {
+                "connect": None,
+                "read": None,
+                "write": None,
+                "pool": None,
+            }
 
     def test_the_timeout_is_unchanged_and_retries_are_per_client(self, wire):
         default = LLMClient(user_id="u", agent_name="scenario_analysis")
@@ -571,8 +628,15 @@ class TestGenerationIsUnchanged:
             cls.return_value.chat.return_value = json.dumps(_full(1))
             _generator(config).generate("Add vouchers", user_id="u")
         kwargs = cls.return_value.chat.call_args.kwargs
-        assert set(kwargs) == {"user_message", "system_prompt", "temperature", "max_tokens"}
+        assert set(kwargs) == {
+            "user_message",
+            "system_prompt",
+            "temperature",
+            "max_tokens",
+            "enable_thinking",
+        }
         assert kwargs["temperature"] == 0.1 and kwargs["max_tokens"] == 8192
+        assert kwargs["enable_thinking"] is False
 
 
 # ── ترکیبِ TaskInput در pipeline ─────────────────────────────────────────────

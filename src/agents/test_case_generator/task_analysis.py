@@ -47,6 +47,7 @@ from src.agents.test_case_generator.json_output import (
 )
 from src.agents.test_case_generator.postman_summary import build_postman_summary
 from src.agents.test_case_generator.task_analysis_diagnostics import (
+    DIAG_STAGE_CONDENSE,
     DIAG_STAGE_DIRECT,
     DIAG_STAGE_EXPAND,
     DIAG_STAGE_PLAN,
@@ -55,6 +56,11 @@ from src.agents.test_case_generator.task_analysis_diagnostics import (
     request_sizes,
     response_metadata,
     stage_label,
+)
+from src.agents.test_case_generator.task_condenser import (
+    CONDENSE_MAX_OUTPUT_TOKENS,
+    TaskCondensationError,
+    condense_task,
 )
 from src.agents.test_case_generator.variable_dependencies import (
     RequestedVariable,
@@ -225,15 +231,53 @@ LOW_OUTPUT_LIMIT_WARNING_THRESHOLD = 4096
 # (finish_reason="length") هرگز خوانده نمی‌شود و تولیدِ مرحله‌ای (برنامه، سپس
 # دسته‌های گسترش) جایگزین می‌شود. بدونِ این سقف، Direct برای تسکی که خروجی‌اش
 # بزرگ است تا timeoutِ gateway ادامه می‌داد (HTTP 504) به‌جای این‌که زود به مسیرِ
-# مرحله‌ای برود. برنامه و گسترش این سقف را ارث نمی‌برند (پیش‌فرض: بدونِ سقف)؛ چون
-# برنامه‌ی بریده هیچ مسیرِ جایگزینی ندارد، سقف گذاشتن روی آن همان خطای قبلی را
-# برمی‌گرداند.
+# مرحله‌ای برود. مرحلهها این سقفِ کوچک را ارث نمیبرند:
+# سقفِ جداگانه و کافیِ STAGED_MAX_OUTPUT_TOKENS را میگیرند
+# (توضیحِ پایین).
 DIRECT_MAX_OUTPUT_TOKENS = 8192
+
+# سقفِ صریحِ مرحله‌های مرحلهای (برنامه و دستههای گسترش) وقتی فراخوانِ سازی
+# ``max_tokens`` نداده است. دلیلِ لزوم: پیشفرضِ ارائهدهنده ۴۰۹۶ توکن است و با
+# تسکهای متوسط (مثلاً ۱۳۲هزار کاراکتر → ۵۸ حقیقت) «برنامهی فشرده» خودش به این
+# سقف میخورد و چون هیچ مسیرِ جایگزینی بعد از برنامه نیست، Step 1 کاملاً شکست
+# میخورد. ``max_tokens`` یک سقف است نه هدف — مدل وقتی JSON اش تمام شد متوقف
+# میشود (finish_reason="stop") و تنها در تسکهای خیلی بزرگ به سقف نزدیک میشود.
+# کاوشِ gateway تأیید کرد مقادیر تا ۶۵۵۳۶ پذیرفته میشوند؛ ۱۶۳۸۴ حاشیهی کافی
+# میدهد و retryِ پس از 504 با نصف آن (۸۱۹۲) هنوز هم جای کافی برای برنامه است.
+STAGED_MAX_OUTPUT_TOKENS = 16_384
+
+# حتی با سقفِ بزرگ، gateway نمی‌تواند «برنامه»ی یک تسکِ بزرگ را در یک فراخوانی
+# قابل‌اتکا تمام کند (کاوشِ زنده: ۵۸ حقیقت → 504؛ حتی partهای ۱۶حقیقتی روی داده‌ی
+# واقعی نیز ممکن است 504 بگیرند). بنابراین «برنامه» به partهای کوچک تقسیم می‌شود؛
+# و اگر یک part بعد از retryِ داخلیِ _chat همچنان gateway timeout بگیرد، همان part
+# به صورت تطبیقی به subpartهای کوچک‌تر شکسته می‌شود (fail-closed: بدون partial JSON).
+PLAN_FACTS_PER_CHUNK = 8
+PLAN_MIN_FACTS_PER_CHUNK = 1
 
 # retryِ SDK برای فراخوانی‌های این قدم. هر فراخوانی چند دقیقه طول می‌کشد و یک
 # timeoutِ gateway (HTTP 504) با همان درخواستِ یکسان دوباره رخ می‌دهد؛ retry فقط
 # زمانِ شکست را سه برابر می‌کرد. بقیه‌ی قدم‌ها همان پیش‌فرضِ SDK را دارند.
 TASK_ANALYSIS_MAX_RETRIES = 0
+
+# Step 1 تنها مرحلهای است که نباید توسط timeoutِ سمت پروژه (SDK/httpx) قطع شود.
+# تسکهای خیلی بزرگ (مثلاً ۱۷۰٬۰۰۰ کاراکتر) ممکن است بیشتر از سقفِ پیشفرضِ
+# SDK زمان ببرند؛ با ``timeout=None`` فقط ارائهدهنده/ gateway در صورت لزوم
+# timeout میدهد و همان خطا از سمت آنهاست، نه از سمت پروژه. بقیه قدمها همان
+# پیشفرض SDK را نگه میدارند.
+TASK_ANALYSIS_DISABLE_TIMEOUT = True
+
+# Step 1 should never spend its whole output budget on hidden reasoning.
+#
+# Observed on the configured gateway: for large/ambiguous prompts the model
+# returned finish_reason='length' with reasoning_tokens == completion_tokens
+# and an empty content — no JSON was ever produced, so neither the Direct nor
+# the staged plan could be read. Probing the API showed that the top-level
+# ``enable_thinking`` body key is the only control this gateway honours;
+# reasoning_effort, reasoning.effort, thinking.type and
+# chat_template_kwargs.enable_thinking were all ignored. False is passed for
+# every Step 1 call (condense, direct, plan and expansion) through
+# LLMClient.chat(enable_thinking=...). Other steps are untouched.
+TASK_ANALYSIS_ENABLE_THINKING = False
 
 
 class TaskAnalysisError(RuntimeError):
@@ -488,6 +532,263 @@ def build_plan_prompt(
     )
 
 
+_PLAN_ENV_HEADER = "## Environment evidence"
+_PLAN_META_HEADER = "## Condensation metadata"
+_PLAN_BULLET_RE = re.compile(r"^- \[")
+_PLAN_PART_MARKER_RE = re.compile(r"^This is plan part \d+ of \d+\.")
+
+
+def split_condensed_task_for_plan(
+    task_description: str, facts_per_chunk: int = PLAN_FACTS_PER_CHUNK
+) -> list[str]:
+    """Split a condensed Step 1 task into bounded plan parts.
+
+    Only the fact bullets are divided. The verbatim environment-evidence
+    section and the condensation metadata are copied into every part: the
+    plan prompt must still be able to emit ``environment_decisions`` from the
+    original sources. A task that is not in the condensed format, or that fits
+    in one part, is returned unchanged so small inputs keep their exact path.
+    """
+    lines = task_description.splitlines()
+    section_starts = [i for i, line in enumerate(lines) if line.startswith("## ")]
+    if not section_starts:
+        return [task_description]
+
+    env_index = next(
+        (i for i in section_starts if lines[i].startswith(_PLAN_ENV_HEADER)), None
+    )
+    if env_index is None:
+        return [task_description]
+    meta_index = next(
+        (i for i in section_starts if i > env_index and lines[i].startswith(_PLAN_META_HEADER)),
+        None,
+    )
+
+    preamble = [
+        line
+        for line in lines[: section_starts[0]]
+        if not _PLAN_PART_MARKER_RE.match(line)
+        and not line.startswith("Cover ONLY the facts in this part;")
+    ]
+    # Drop blank lines left at the edges after marker removal.
+    while preamble and not preamble[0].strip():
+        preamble.pop(0)
+    while preamble and not preamble[-1].strip():
+        preamble.pop()
+    fact_lines = lines[section_starts[0] : env_index]
+    env_lines = lines[env_index : meta_index if meta_index is not None else len(lines)]
+    meta_lines = lines[meta_index:] if meta_index is not None else []
+
+    # Group consecutive bullet blocks under their section header. A bullet
+    # block starts with "- [label; kind]" and continues with indented lines.
+    sections: list[tuple[str, list[list[str]]]] = []
+    current_bullet: list[str] | None = None
+    for line in fact_lines:
+        if line.startswith("## "):
+            if current_bullet is not None:
+                sections[-1][1].append(current_bullet)
+                current_bullet = None
+            sections.append((line, []))
+        elif _PLAN_BULLET_RE.match(line):
+            if current_bullet is not None:
+                sections[-1][1].append(current_bullet)
+            current_bullet = [line]
+        elif current_bullet is not None and (line.startswith("  ") or not line.strip()):
+            current_bullet.append(line)
+        elif current_bullet is not None:
+            sections[-1][1].append(current_bullet)
+            current_bullet = None
+    if current_bullet is not None:
+        sections[-1][1].append(current_bullet)
+    sections = [(header, bullets) for header, bullets in sections if header and bullets]
+
+    total = sum(len(bullets) for _, bullets in sections)
+    if total <= facts_per_chunk:
+        return [task_description]
+
+    # Flatten, then re-group. Section headers are restored when rebuilt.
+    flat: list[tuple[str, list[str]]] = []
+    for header, bullets in sections:
+        flat.extend((header, bullet) for bullet in bullets)
+    parts: list[list[tuple[str, list[str]]]] = [
+        flat[i : i + facts_per_chunk] for i in range(0, len(flat), facts_per_chunk)
+    ]
+
+    rendered: list[str] = []
+    for number, part in enumerate(parts, start=1):
+        body = list(preamble)
+        body += [
+            f"This is plan part {number} of {len(parts)}. Cover ONLY the facts "
+            "in this part; other parts cover the rest of the task.",
+            "",
+        ]
+        for header, bullet in part:
+            if not body or body[-1] != header:
+                body += [header, ""]
+            body += bullet
+        body += ["", *env_lines]
+        if meta_lines:
+            body += ["", *meta_lines]
+            body = [
+                (
+                    f"- Extracted facts: {len(part)}"
+                    if line.startswith("- Extracted facts:")
+                    else line
+                )
+                for line in body
+            ]
+        rendered.append("\n".join(body).rstrip() + "\n")
+    return rendered
+
+
+def _plan_fact_count(task_description: str) -> int:
+    """Count condensed fact bullets in a Step 1 plan task/part."""
+    return sum(
+        1
+        for line in task_description.splitlines()
+        if _PLAN_BULLET_RE.match(line)
+        and "environment]" not in line
+    )
+
+
+def merge_plans(plans: list[TaskAnalysisPlan]) -> TaskAnalysisPlan:
+    """Deterministically merge the bounded plan parts into one plan.
+
+    Every test case and requirement id is rewritten once, and all references
+    (requirement refs, dropped cases, requested variables) are remapped with
+    it. Duplicate requirements, clarifications and variables are removed in
+    first-seen order; environment decisions stay as raw model data for the
+    original-source validator.
+    """
+    if len(plans) == 1:
+        return plans[0]
+
+    merged_cases: list[dict] = []
+    merged_requirements: list[dict] = []
+    merged_identified: list[str] = []
+    merged_clarifications: list[str] = []
+    merged_variables: list[dict] = []
+    merged_environment: list[object] = []
+    seen_environment: set[str] = set()
+    merged_dropped: list[dict] = []
+    summaries: list[str] = []
+
+    for part_number, plan in enumerate(plans, start=1):
+        summaries.extend(str(plan.get("task_summary") or "").split())
+        case_ids: dict[str, str] = {}
+        part_cases: list[dict] = []
+        for case in plan.get("test_cases") or []:
+            new_id = f"TC-{len(merged_cases) + 1:03d}"
+            case_ids[str(case.get("id"))] = new_id
+            copied = dict(case)
+            copied["id"] = new_id
+            part_cases.append(copied)
+            merged_cases.append(copied)
+
+        req_ids: dict[str, str] = {}
+        for requirement in plan.get("requirements") or []:
+            old = str(requirement.get("id"))
+            new = f"{old}-P{part_number}"
+            req_ids[old] = new
+            copied = dict(requirement)
+            copied["id"] = new
+            merged_requirements.append(copied)
+
+        def remap_refs(value: object) -> object:
+            if isinstance(value, list):
+                return [req_ids.get(str(ref), str(ref)) for ref in value]
+            return value
+
+        def remap_case_ids(value: object) -> object:
+            if isinstance(value, list):
+                return [case_ids.get(str(ref), str(ref)) for ref in value]
+            return value
+
+        for case in part_cases:
+            if case.get("requirement_refs") is not None:
+                case["requirement_refs"] = remap_refs(case["requirement_refs"])
+            for check in case.get("checks") or []:
+                if isinstance(check, dict) and check.get("requirement_ref") is not None:
+                    check["requirement_ref"] = req_ids.get(
+                        str(check["requirement_ref"]), str(check["requirement_ref"])
+                    )
+
+        for value in plan.get("identified_requirements") or []:
+            if value not in merged_identified:
+                merged_identified.append(value)
+        for value in plan.get("clarifications") or []:
+            if value not in merged_clarifications:
+                merged_clarifications.append(value)
+        seen_variables = {var.get("name") for var in merged_variables}
+        for variable in plan.get("variables") or []:
+            copied = dict(variable)
+            if copied.get("source_test_case_id") is not None:
+                copied["source_test_case_id"] = case_ids.get(
+                    str(copied["source_test_case_id"]), str(copied["source_test_case_id"])
+                )
+            for consumer in copied.get("consumers") or []:
+                if isinstance(consumer, dict) and consumer.get("test_case_id") is not None:
+                    consumer["test_case_id"] = case_ids.get(
+                        str(consumer["test_case_id"]), str(consumer["test_case_id"])
+                    )
+            if copied.get("name") not in seen_variables:
+                seen_variables.add(copied.get("name"))
+                merged_variables.append(copied)
+
+        for dropped in plan.get("dropped_test_cases") or []:
+            copied = dict(dropped)
+            if copied.get("covered_by") is not None:
+                copied["covered_by"] = remap_case_ids(copied["covered_by"])
+            if copied.get("requirement_refs") is not None:
+                copied["requirement_refs"] = remap_refs(copied["requirement_refs"])
+            merged_dropped.append(copied)
+
+        decisions = plan.get("environment_decisions")
+        if isinstance(decisions, list):
+            for decision in decisions:
+                copied = (
+                    json.loads(json.dumps(decision, ensure_ascii=False))
+                    if isinstance(decision, (dict, list))
+                    else decision
+                )
+                case_refs: list[str] = []
+                if isinstance(copied, dict) and copied.get("test_case_ids") is not None:
+                    case_refs = [str(ref) for ref in (remap_case_ids(copied["test_case_ids"]) or [])]
+                key_source = dict(copied) if isinstance(copied, dict) else copied
+                if isinstance(key_source, dict):
+                    key_source.pop("test_case_ids", None)
+                key = json.dumps(key_source, ensure_ascii=False, sort_keys=True, default=str)
+                if key not in seen_environment:
+                    seen_environment.add(key)
+                    if isinstance(copied, dict) and case_refs:
+                        copied["test_case_ids"] = case_refs
+                    merged_environment.append(copied)
+                elif isinstance(copied, dict) and case_refs:
+                    for existing in merged_environment:
+                        if not isinstance(existing, dict):
+                            continue
+                        existing_key = dict(existing)
+                        existing_key.pop("test_case_ids", None)
+                        if json.dumps(existing_key, ensure_ascii=False, sort_keys=True, default=str) == key:
+                            current = [str(ref) for ref in existing.get("test_case_ids") or []]
+                            existing["test_case_ids"] = list(dict.fromkeys(current + case_refs))
+                            break
+
+    merged = TaskAnalysisPlan(
+        task_summary=" ".join(summaries) or f"Plan parts: {len(plans)}",
+        identified_requirements=merged_identified,
+        test_cases=merged_cases,  # type: ignore[typeddict-item]
+        clarifications=merged_clarifications,
+        variables=merged_variables,  # type: ignore[typeddict-item]
+    )
+    if merged_requirements:
+        merged["requirements"] = merged_requirements
+    if merged_dropped:
+        merged["dropped_test_cases"] = merged_dropped
+    merged["environment_decisions"] = merged_environment
+    return merged
+
+
 def build_details_prompt(
     prompt_path: Path | str,
     task_description: str,
@@ -724,6 +1025,7 @@ def _dedupe(cases: list[TaskTestCase]) -> list[TaskTestCase]:
             tuple(step.lower() for step in case["steps"]),
             case["expected_result"].lower(),
             case["auth_intent"],
+            tuple(sorted(case.get("requirement_refs") or [])),
         )
         if key in seen:
             continue
@@ -738,7 +1040,8 @@ def _dedupe(cases: list[TaskTestCase]) -> list[TaskTestCase]:
 # آن‌ها را می‌فرستد، قطعی سنجیده می‌شوند تا
 #   * هر تست‌کیس به یک نیازمندیِ رفتاری قابلِ ردیابی باشد؛
 #   * نیازمندیِ «پیاده‌سازی» (مثلاً ثبتِ یک endpoint در یک سیستمِ دسترسی) به
-#     تنهایی تست‌کیس نسازد؛
+#     تنهایی تست‌کیس نسازد؛ این مورد به‌عنوان traceability warning گزارش می‌شود
+#     (نه خطای سخت) تا خروجیِ قابلِ بازبینیِ LLM دور ریخته نشود؛
 #   * کنارگذاشتنِ یک تست‌کیس هیچ پوششِ نیازمندی‌ای را بی‌صدا از بین نبرد.
 
 REQUIREMENT_KINDS = ("behavior", "implementation")
@@ -883,7 +1186,11 @@ def _validate_input_intent(raw: object, where: str, errors: list[str]) -> list[d
 
 
 def _case_traceability(
-    raw_case: dict, case_id: str, known: dict[str, str] | None, errors: list[str]
+    raw_case: dict,
+    case_id: str,
+    known: dict[str, str] | None,
+    errors: list[str],
+    warnings: list[str] | None = None,
 ) -> dict:
     """فیلدهای اختیاریِ ردیابی و طراحیِ سطحِ نیازمندیِ یک تست‌کیس."""
     where = f"test case {case_id!r}"
@@ -894,12 +1201,16 @@ def _case_traceability(
     if refs:
         extras["requirement_refs"] = refs
         if known is not None and all(known.get(ref) == "implementation" for ref in refs):
-            errors.append(
+            msg = (
                 f"{where}: it is traced only to implementation requirement(s) "
                 f"{', '.join(refs)}. An implementation requirement is kept for "
                 f"traceability but does not by itself require a test case; trace the "
                 f"case to a behaviour requirement or drop it."
             )
+            if warnings is not None:
+                warnings.append(msg)
+            else:
+                errors.append(msg)
     checks = _validate_checks(raw_case.get("checks"), f"{where}.checks", errors)
     if checks:
         extras["checks"] = checks
@@ -984,7 +1295,9 @@ def _apply_traceability(
 
     warnings: list[str] = []
     for case in kept:
-        extras = _case_traceability(raw_by_id.get(case["id"], {}), case["id"], known, errors)
+        extras = _case_traceability(
+            raw_by_id.get(case["id"], {}), case["id"], known, errors, warnings
+        )
         case.update(extras)  # type: ignore[typeddict-item]
         if requirements and not extras.get("requirement_refs"):
             warnings.append(
@@ -1035,6 +1348,17 @@ def validate_analysis(data: dict) -> TaskAnalysisResult:
             errors.append(f"duplicate test case id {case['id']!r} — ids must be unique.")
         seen_ids.add(case["id"])
 
+    # Attach requirement_refs before dedupe so identical executable cases that
+    # cover different requirements (e.g. chunked plan parts) are not collapsed.
+    raw_by_id: dict[str, dict] = {}
+    for raw_case in raw_cases if isinstance(raw_cases, list) else []:
+        if isinstance(raw_case, dict) and _clean(raw_case.get("id")):
+            raw_by_id.setdefault(_clean(raw_case.get("id")), raw_case)
+    for case in cases:
+        raw = raw_by_id.get(case["id"], {})
+        refs = raw.get("requirement_refs")
+        if isinstance(refs, list):
+            case["requirement_refs"] = [str(r) for r in refs if str(r).strip()]
     kept = _dedupe(cases)
     variables = validate_requested_variables(data.get("variables"), kept, errors)
     structured, dropped, trace_warnings = _apply_traceability(data, kept, errors)
@@ -1359,6 +1683,34 @@ def _batches(items: list, size: int) -> list[list]:
     return [items[start : start + size] for start in range(0, len(items), size)]
 
 
+def _is_gateway_timeout(exc: BaseException) -> bool:
+    """HTTP 504 from the provider gateway/proxy, not a project-side error."""
+    if getattr(exc, "status_code", None) == 504:
+        return True
+    text = str(exc)
+    return "HTTP 504" in text or "Gateway Timeout" in text
+
+
+def _smaller_max_tokens(max_tokens: int | None) -> int | None:
+    """Halve the output cap for one retry after a gateway timeout."""
+    if max_tokens is None:
+        return 4_096
+    return max(256, max_tokens // 2)
+
+
+def _annotate_gateway_timeout(exc: BaseException, stage: str) -> None:
+    """Name the exact Step 1 call in the final gateway error message."""
+    if not _is_gateway_timeout(exc):
+        return
+    if exc.args and str(exc.args[0]).startswith("Step 1 LLM call ["):
+        return
+    prefix = f"Step 1 LLM call [{stage}] hit an upstream gateway timeout. "
+    if exc.args:
+        exc.args = (prefix + str(exc.args[0]), *exc.args[1:])
+    else:
+        exc.args = (prefix,)
+
+
 # ── تولید ────────────────────────────────────────────────────────────────────
 
 class TaskAnalysisGenerator:
@@ -1372,10 +1724,12 @@ class TaskAnalysisGenerator:
     پارامترها:
         debug_config        : تنظیماتِ لاگِ پروژه
         temperature         : دمای LLM — پایین، چون خروجی باید ساختاریافته باشد
-        max_tokens          : سقفِ برنامه و دسته‌های گسترش. پیش‌فرض None —
-                              max_tokens برای آن‌ها فرستاده نمی‌شود و فقط
-                              سقف‌های خودِ ارائه‌دهنده/مدل/context/gateway
-                              برقرارند. هیچ متغیرِ محیطی‌ای این را عوض نمی‌کند.
+        max_tokens          : سقفِ برنامه و دسته‌های گسترش. پیش‌فرض
+                              STAGED_MAX_OUTPUT_TOKENS (16,384) — سقفِ پیش‌فرضِ
+                              ارائه‌دهنده (4,096) برای «برنامهِ فشرده»ِ تسک‌های
+                              متوسط کافی نبود و Step 1 را میشکست. هر مقدارِ
+                              صریح جایگزین آن میشود. هیچ متغیرِ محیطی‌ای این را
+                              عوض نمی‌کند.
         direct_max_tokens   : سقفِ فقط فراخوانیِ یک‌مرحله‌ای (Direct)؛ پیش‌فرض
                               DIRECT_MAX_OUTPUT_TOKENS (۸۱۹۲). None یعنی Direct هم
                               بدونِ سقف. برنامه و گسترش هرگز این مقدار را نمی‌گیرند.
@@ -1408,9 +1762,13 @@ class TaskAnalysisGenerator:
             Path(details_prompt_path) if details_prompt_path else _DETAILS_PROMPT_PATH
         )
         self._temperature = temperature
-        # None (پیش‌فرض) یعنی برنامه هیچ سقفی نمی‌فرستد: LLMClient کلیدِ
-        # max_tokens را از درخواست حذف می‌کند. هیچ متغیرِ محیطی خوانده نمی‌شود.
-        self._max_tokens: int | None = max_tokens
+        # برخلافِ Direct، مرحلهها نمیتوانند به پیشفرضِ ۴۰۹۶ ارائهدهنده تکیه
+        # کنند: «برنامه» تنها مسیر است و بریدگیاش هیچ جایگزینی ندارد. بنابراین
+        # پیشفرض، سقفِ صریح و کافیِ STAGED_MAX_OUTPUT_TOKENS است؛ مقدارِ صریحِ
+        # فراخوان آنرا override میکند.
+        self._max_tokens: int | None = (
+            STAGED_MAX_OUTPUT_TOKENS if max_tokens is None else max_tokens
+        )
         self._direct_max_tokens: int | None = direct_max_tokens
         for label, value in (("max_tokens", max_tokens), ("direct_max_tokens", direct_max_tokens)):
             if value is not None and (
@@ -1454,13 +1812,21 @@ class TaskAnalysisGenerator:
         # خلاصه‌ی محدودِ Collectionهای پیوست‌شده — شاهدِ کمکی، جدا از متنِ تسک. بدونِ
         # Collection متنش خالی است و پیامِ کاربر دقیقاً همان پیامِ قبلی می‌ماند.
         postman = build_postman_summary(sources)
+        llm = LLMClient(
+            user_id=user_id,
+            agent_name=self.name,
+            max_retries=TASK_ANALYSIS_MAX_RETRIES,
+            disable_timeout=TASK_ANALYSIS_DISABLE_TIMEOUT,
+        )
+        analysis_task = self._condense_for_analysis(llm, task_description, user_id)
         system_prompt, user_message = build_prompt(
-            self._prompt_path, task_description, developed_services, postman.text
+            self._prompt_path, analysis_task, developed_services, postman.text
         )
         self._log.info(
             "شروع تحلیل تسک",
             user_id=user_id,
             task_chars=len(task_description),
+            analysis_task_chars=len(analysis_task),
             services_chars=len(developed_services or ""),
             postman_collections=len(postman.collections),
             postman_requests_listed=postman.included,
@@ -1477,17 +1843,27 @@ class TaskAnalysisGenerator:
             user_chars=len(user_message),
         )
 
-        llm = LLMClient(
-            user_id=user_id, agent_name=self.name, max_retries=TASK_ANALYSIS_MAX_RETRIES
-        )
         self._log.debug("ارسال تسک به LLM")
-        raw = self._chat(
-            llm,
-            system_prompt,
-            user_message,
-            stage=DIAG_STAGE_DIRECT,
-            max_tokens=self._direct_max_tokens,
-        )
+        try:
+            raw = self._chat(
+                llm,
+                system_prompt,
+                user_message,
+                stage=DIAG_STAGE_DIRECT,
+                max_tokens=self._direct_max_tokens,
+            )
+        except Exception as exc:
+            if not _is_gateway_timeout(exc):
+                raise
+            return self._staged_after_direct_gateway_timeout(
+                llm,
+                analysis_task,
+                developed_services,
+                sources,
+                task_description,
+                postman.text,
+                exc,
+            )
         self._log.trace("پاسخ LLM دریافت شد", response_chars=len(raw or ""))
 
         # پاسخِ بریده را نه ترمیم می‌کنیم و نه حدس می‌زنیم. به‌جای خطا، تولیدِ
@@ -1501,7 +1877,7 @@ class TaskAnalysisGenerator:
             )
             result, raw_decisions = self._generate_staged(
                 llm,
-                task_description,
+                analysis_task,
                 developed_services,
                 self._direct_truncation_reason(),
                 single_call=GenerationAttempt(
@@ -1513,7 +1889,7 @@ class TaskAnalysisGenerator:
             )
         else:
             result, raw_decisions = self._analyze_single_call(
-                llm, raw, task_description, developed_services, postman.text
+                llm, raw, analysis_task, developed_services, postman.text
             )
 
         result.update(
@@ -1530,6 +1906,45 @@ class TaskAnalysisGenerator:
             test_cases=len(result["test_cases"]),
         )
         return result
+
+    def _condense_for_analysis(
+        self, llm: LLMClient, task_description: str, user_id: str
+    ) -> str:
+        """متنِ Step 1 را فقط برای تسکهای خیلی بزرگ فشرده میکند.
+
+        منابعِ اصلی دستنخورده میمانند؛ فقط متنی که به پرامپت میرود کوچک میشود.
+        هر خطای فشردهساز به ``TaskAnalysisError`` تبدیل میشود تا پیامش صریح باشد،
+        ولی خطای شبکه/ gateway همانطور که هست بالا میرود.
+        """
+
+        def chat(
+            system_prompt: str, user_message: str, number: int, total: int
+        ) -> str:
+            return self._chat(
+                llm,
+                system_prompt,
+                user_message,
+                stage=DIAG_STAGE_CONDENSE,
+                max_tokens=CONDENSE_MAX_OUTPUT_TOKENS,
+                batch=number,
+                batches=total,
+            )
+
+        try:
+            condensed = condense_task(task_description, chat)
+        except TaskCondensationError as exc:
+            raise TaskAnalysisError(str(exc)) from exc
+        if condensed.condensed:
+            self._log.info(
+                "ورودیِ خیلی بزرگِ Step 1 فشرده شد",
+                user_id=user_id,
+                original_chars=condensed.original_chars,
+                analysis_chars=len(condensed.text),
+                source_parts=condensed.chunks,
+                facts=condensed.facts,
+                retried_chunks=condensed.retried_chunks,
+            )
+        return condensed.text
 
     def _analyze_single_call(
         self,
@@ -1586,9 +2001,74 @@ class TaskAnalysisGenerator:
             "was used instead."
         )
 
-    def _limit_hint(self) -> str:
-        """کدام سقف و از کجا — تا کاربر بداند کدام متغیر را باید عوض کند."""
-        if self._max_tokens is None:
+    def _direct_gateway_timeout_reason(self) -> str:
+        """Why the single large Direct call was abandoned — shown only if staging fails."""
+        return (
+            "The single-call (Direct Analysis) request hit an upstream HTTP 504 "
+            "gateway timeout, both on the original attempt and on one retry with a "
+            "smaller output cap. No response was read or repaired. Staged generation "
+            "(test case plan, then detail batches) was used instead."
+        )
+
+    def _staged_after_direct_gateway_timeout(
+        self,
+        llm: LLMClient,
+        task_description: str,
+        developed_services: str,
+        sources: Any,
+        original_task: str,
+        postman_summary: str,
+        exc: Exception,
+    ) -> TaskAnalysisResult:
+        """A gateway timeout on the large Direct call must not end Step 1.
+
+        Staged generation sends several smaller requests, so it can still succeed
+        when the one large request timed out upstream. The original sources are
+        still used for environment evidence; nothing is silently dropped.
+        """
+        self._log.warning(
+            "Direct Analysis hit a gateway timeout — falling back to staged generation",
+            **error_metadata(exc),
+            batch_size=self._batch_size,
+        )
+        result, raw_decisions = self._generate_staged(
+            llm,
+            task_description,
+            developed_services,
+            self._direct_gateway_timeout_reason(),
+            single_call=GenerationAttempt(
+                stage=STAGE_SINGLE_CALL,
+                test_cases_state="gateway timeout (HTTP 504; no response was read)",
+                response_id="",
+            ),
+            postman_summary=postman_summary,
+        )
+        result.update(
+            extract_environment_decisions(
+                raw_decisions,
+                sources if sources is not None else sources_from_text(original_task),
+                [case["id"] for case in result["test_cases"]],
+            )
+        )
+        self._log_result(result)
+        return result
+
+    def _limit_hint(self, sent_caps: list[int | None] | None = None) -> str:
+        """کدام سقف واقعاً فرستاده شد —including a gateway-timeout retry.
+
+        ``sent_caps`` همان چیزی است که ``_chat`` واقعاً فرستاده است (مثلاً
+        ``[16384, 8192]`` وقتی درخواستِ اول 504 داد و retry با سقفِ نصفه انجام شد).
+        نبودنش یعنی هنوز تلاشی ثبت نشده، پس رفتارِ قدیمی حفظ میشود.
+        """
+        caps = sent_caps or [self._max_tokens]
+        if all(cap == caps[0] for cap in caps) and caps[0] is not None:
+            return (
+                f"Task Analysis used an output limit of {caps[0]} tokens per "
+                "call (source: the staged-generation default unless the caller "
+                "overrode it). Whether the configured model can actually produce "
+                "that many tokens cannot be determined from the application."
+            )
+        if all(cap is None for cap in caps):
             return (
                 "Task Analysis does not impose an output token limit: no max_tokens "
                 "was sent with any of its requests, so the provider's own limits "
@@ -1597,11 +2077,17 @@ class TaskAnalysisGenerator:
                 "size of the task or its attachments, or raising the provider-side "
                 "limit, are the remaining options."
             )
+        described = ", ".join(
+            "the provider's own default" if cap is None else f"{cap} tokens" for cap in caps
+        )
         return (
-            f"Task Analysis used an output limit of {self._max_tokens} tokens per "
-            "call (source: max_tokens argument). Whether the configured model can "
-            "actually produce that many tokens cannot be determined from the "
-            "application."
+            f"In this Step 1 stage the output caps actually sent were: {described}. "
+            "A smaller cap is used once when the first request hits an upstream "
+            "HTTP 504 gateway timeout. If the response stopped early with no usable "
+            "JSON, the provider spent its output budget without returning an answer; "
+            "the application never repairs or guesses a partial response. The limit "
+            "came from the provider, model, context window or gateway, not from an "
+            "undocumented application setting."
         )
 
     def _chat(
@@ -1614,14 +2100,21 @@ class TaskAnalysisGenerator:
         max_tokens: int | None,
         batch: int | None = None,
         batches: int | None = None,
+        sent_caps: list[int | None] | None = None,
     ) -> str:
         """همه‌ی فراخوانی‌ها همان temperature و سقفِ توکن را می‌گیرند.
 
         عیب‌یابی (فقط فراداده): پیش از درخواست اندازه‌ی ورودی، پس از آن زمان و
         نتیجه و usage، و در خطا نوع/کدِ HTTP/request id ثبت می‌شود. خودِ فراخوانی،
-        پاسخ و خطا دقیقاً همان‌اند — خطا بدونِ تغییر دوباره پرتاب می‌شود.
+        پاسخ و خطا دقیقاً هماناند — خطا بدونِ تغییر دوباره پرتاب میشود.
+        ``sent_caps`` (اختیاری) هر سقفی که واقعاً فرستاده میشود را ثبت میکند تا
+        پیامِ بریدگی بتواند دقیقاً بگوید کدام سقفها بکار رفتهاند.
         """
+        # One gateway 504 gets a single retry with a smaller output cap;
+        # every other error rethrows unchanged. The stage is added to final 504s.
         where: dict[str, object] = {"stage": stage, "max_tokens": max_tokens}
+        if sent_caps is not None:
+            sent_caps.append(max_tokens)
         if batch is not None:
             where.update(batch=batch, batches=batches)
         self._log.info(
@@ -1637,15 +2130,50 @@ class TaskAnalysisGenerator:
                     system_prompt=system_prompt,
                     temperature=self._temperature,
                     max_tokens=max_tokens,
+                    enable_thinking=TASK_ANALYSIS_ENABLE_THINKING,
                 )
         except Exception as exc:
-            self._log.error(
-                "درخواستِ LLMِ تحلیلِ تسک شکست خورد",
+            if not _is_gateway_timeout(exc):
+                raise
+            # 504 is the upstream gateway giving up, not a malformed request.
+            # Repeating the identical request would only spend another gateway
+            # timeout, so retry once with a smaller output budget.
+            retry_tokens = _smaller_max_tokens(max_tokens)
+            if sent_caps is not None:
+                sent_caps.append(retry_tokens)
+            self._log.warning(
+                "gateway timeout — retrying once with a smaller output limit",
                 **where,
-                elapsed_s=round(time.perf_counter() - started, 3),
+                retry_max_tokens=retry_tokens,
                 **error_metadata(exc),
             )
-            raise
+            try:
+                with diagnostic_stage(stage_label(stage, batch, batches)):
+                    raw = llm.chat(
+                        user_message=user_message,
+                        system_prompt=system_prompt,
+                        temperature=self._temperature,
+                        max_tokens=retry_tokens,
+                        enable_thinking=TASK_ANALYSIS_ENABLE_THINKING,
+                    )
+            except Exception as retry_exc:
+                _annotate_gateway_timeout(retry_exc, stage_label(stage, batch, batches))
+                self._log.error(
+                    "Step 1 LLM retry also failed after gateway timeout",
+                    **where,
+                    retry_max_tokens=retry_tokens,
+                    elapsed_s=round(time.perf_counter() - started, 3),
+                    **error_metadata(retry_exc),
+                )
+                raise
+            self._log.info(
+                "LLM response received after gateway-timeout retry",
+                **where,
+                retry_max_tokens=retry_tokens,
+                elapsed_s=round(time.perf_counter() - started, 3),
+                **response_metadata(raw),
+            )
+            return raw
         self._log.info(
             "پاسخِ LLMِ تحلیلِ تسک دریافت شد",
             **where,
@@ -1689,11 +2217,158 @@ class TaskAnalysisGenerator:
         single_call: GenerationAttempt | None = None,
         postman_summary: str = "",
     ) -> TaskAnalysisPlan:
+        parts = split_condensed_task_for_plan(task_description)
+        if len(parts) == 1:
+            return self._plan_part_with_adaptive_split(
+                llm,
+                parts[0],
+                developed_services,
+                fallback_reason,
+                single_call,
+                postman_summary,
+                facts_per_chunk=PLAN_FACTS_PER_CHUNK,
+            )
+
+        self._log.info(
+            "تولیدِ مرحله‌ای: «برنامه» به قسمت‌های کوچک تقسیم شد",
+            parts=len(parts),
+            facts_per_part=PLAN_FACTS_PER_CHUNK,
+            task_chars=len(task_description),
+        )
+        plans: list[TaskAnalysisPlan] = []
+        queue: list[tuple[str, int | None]] = [(part, PLAN_FACTS_PER_CHUNK) for part in parts]
+        index = 0
+        while index < len(queue):
+            part_text, facts_per_chunk = queue[index]
+            try:
+                plans.append(
+                    self._plan_part(
+                        llm,
+                        part_text,
+                        developed_services,
+                        fallback_reason,
+                        single_call if index == 0 else None,
+                        postman_summary,
+                        part=index + 1,
+                        total=len(queue),
+                    )
+                )
+                index += 1
+            except Exception as exc:
+                if not _is_gateway_timeout(exc):
+                    raise
+                subparts = self._split_plan_part_for_timeout(
+                    part_text, facts_per_chunk=facts_per_chunk
+                )
+                if len(subparts) <= 1:
+                    raise
+                self._log.warning(
+                    "gateway timeout on plan part — splitting adaptively",
+                    part=index + 1,
+                    total=len(queue),
+                    facts_in_part=_plan_fact_count(part_text),
+                    subparts=len(subparts),
+                    previous_facts_per_chunk=facts_per_chunk,
+                )
+                queue[index : index + 1] = [
+                    (subpart, max(PLAN_MIN_FACTS_PER_CHUNK, facts_per_chunk // 2))
+                    for subpart in subparts
+                ]
+        return merge_plans(plans)
+
+    def _split_plan_part_for_timeout(
+        self, task_description: str, *, facts_per_chunk: int
+    ) -> list[str]:
+        """Split a timed-out plan part into smaller parts, if possible."""
+        fact_count = _plan_fact_count(task_description)
+        if fact_count <= PLAN_MIN_FACTS_PER_CHUNK:
+            return [task_description]
+        next_size = max(PLAN_MIN_FACTS_PER_CHUNK, facts_per_chunk // 2)
+        # Ensure progress even when facts_per_chunk was already small.
+        if next_size >= fact_count:
+            next_size = max(PLAN_MIN_FACTS_PER_CHUNK, fact_count // 2)
+        if next_size < PLAN_MIN_FACTS_PER_CHUNK:
+            return [task_description]
+        parts = split_condensed_task_for_plan(task_description, facts_per_chunk=next_size)
+        return parts if len(parts) > 1 else [task_description]
+
+    def _plan_part_with_adaptive_split(
+        self,
+        llm: LLMClient,
+        task_description: str,
+        developed_services: str,
+        fallback_reason: str,
+        single_call: GenerationAttempt | None = None,
+        postman_summary: str = "",
+        *,
+        facts_per_chunk: int,
+    ) -> TaskAnalysisPlan:
+        """Plan a single (possibly unsplit) task, splitting adaptively on 504."""
+        queue: list[tuple[str, int | None]] = [(task_description, facts_per_chunk)]
+        plans: list[TaskAnalysisPlan] = []
+        index = 0
+        while index < len(queue):
+            part_text, current_size = queue[index]
+            try:
+                plans.append(
+                    self._plan_part(
+                        llm,
+                        part_text,
+                        developed_services,
+                        fallback_reason,
+                        single_call if index == 0 and len(queue) == 1 else None,
+                        postman_summary,
+                        part=index + 1 if len(queue) > 1 else None,
+                        total=len(queue) if len(queue) > 1 else None,
+                    )
+                )
+                index += 1
+            except Exception as exc:
+                if not _is_gateway_timeout(exc):
+                    raise
+                subparts = self._split_plan_part_for_timeout(
+                    part_text, facts_per_chunk=current_size or facts_per_chunk
+                )
+                if len(subparts) <= 1:
+                    raise
+                self._log.warning(
+                    "gateway timeout on plan — splitting adaptively",
+                    part=index + 1,
+                    total=len(queue),
+                    facts_in_part=_plan_fact_count(part_text),
+                    subparts=len(subparts),
+                    previous_facts_per_chunk=current_size,
+                )
+                queue[index : index + 1] = [
+                    (subpart, max(PLAN_MIN_FACTS_PER_CHUNK, (current_size or facts_per_chunk) // 2))
+                    for subpart in subparts
+                ]
+        return merge_plans(plans) if len(plans) > 1 else plans[0]
+
+    def _plan_part(
+        self,
+        llm: LLMClient,
+        task_description: str,
+        developed_services: str,
+        fallback_reason: str,
+        single_call: GenerationAttempt | None = None,
+        postman_summary: str = "",
+        part: int | None = None,
+        total: int | None = None,
+    ) -> TaskAnalysisPlan:
         system_prompt, user_message = build_plan_prompt(
             self._plan_prompt_path, task_description, developed_services, postman_summary
         )
+        sent_caps: list[int | None] = []
         raw = self._chat(
-            llm, system_prompt, user_message, stage=DIAG_STAGE_PLAN, max_tokens=self._max_tokens
+            llm,
+            system_prompt,
+            user_message,
+            stage=DIAG_STAGE_PLAN,
+            max_tokens=self._max_tokens,
+            batch=part,
+            batches=total,
+            sent_caps=sent_caps,
         )
 
         truncated = truncation_message(raw)
@@ -1705,7 +2380,7 @@ class TaskAnalysisGenerator:
                 "response could not be used, but the compact test case plan also "
                 "reached the output token limit. No partial test case list was "
                 "used.\n\n"
-                f"{self._limit_hint()}"
+                f"{self._limit_hint(sent_caps)}"
             )
 
         try:
@@ -1717,14 +2392,71 @@ class TaskAnalysisGenerator:
             plan["environment_decisions"] = data.get("environment_decisions")
             return plan
 
-        # هیچ مرحله‌ای تست‌کیس نساخت: همان اعتبارسنجی خطا می‌دهد؛ پیامش فقط با
-        # تشخیصِ مرحله‌ها کامل می‌شود و خطای اصلی به‌عنوانِ علت حفظ می‌شود.
-        attempts = [a for a in (single_call, _empty_attempt(STAGE_PLAN, data, raw)) if a]
+        # A plan part returned valid JSON but empty test_cases. Retry once with
+        # an explicit corrective note; if still empty, fail closed with diagnostics.
+        self._log.warning(
+            "plan part returned empty test_cases — retrying once with corrective note",
+            batch=part,
+            batches=total,
+            response_chars=len(raw or ""),
+        )
+        retry_raw = self._chat(
+            llm,
+            system_prompt,
+            user_message
+            + "\n\nCORRECTION: Your previous response returned an empty \"test_cases\" array. "
+            "You MUST produce at least one test case covering the facts given in this part. "
+            "Do not omit cases because attachments are summarized or unavailable in this part; "
+            "use the facts present here, and list any ambiguity in \"clarifications\".",
+            stage=DIAG_STAGE_PLAN,
+            max_tokens=self._max_tokens,
+            batch=part,
+            batches=total,
+            sent_caps=sent_caps,
+        )
+        retry_truncated = truncation_message(retry_raw)
+        if retry_truncated:
+            attempts = [
+                a
+                for a in (
+                    single_call,
+                    _empty_attempt(STAGE_PLAN, data, raw),
+                    _empty_attempt(f"{STAGE_PLAN} retry", {}, retry_raw),
+                )
+                if a
+            ]
+            raise TaskAnalysisError(
+                f"{fallback_reason}\n\n"
+                "A staged plan part returned empty test_cases and the corrective "
+                "retry reached the output token limit. No partial test case list was "
+                "used.\n\n"
+                f"{self._limit_hint(sent_caps)}"
+                f"{no_test_cases_diagnostics(attempts)}"
+            )
         try:
-            return validate_plan(data)
+            retry_data = extract_json_object(retry_raw)
+        except JsonExtractionError as exc:
+            attempts = [a for a in (single_call, _empty_attempt(STAGE_PLAN, data, raw)) if a]
+            raise TaskAnalysisError(f"{exc}{no_test_cases_diagnostics(attempts)}") from exc
+        if not _has_no_test_cases(retry_data):
+            plan = validate_plan(retry_data)
+            plan["environment_decisions"] = retry_data.get("environment_decisions")
+            return plan
+
+        attempts = [
+            a
+            for a in (
+                single_call,
+                _empty_attempt(STAGE_PLAN, data, raw),
+                _empty_attempt(f"{STAGE_PLAN} retry", retry_data, retry_raw),
+            )
+            if a
+        ]
+        try:
+            return validate_plan(retry_data)
         except TaskAnalysisError as exc:
             self._log.error(
-                "هیچ مرحله‌ای تست‌کیس تولید نکرد",
+                "plan part returned empty test_cases after corrective retry",
                 stages=[a.stage for a in attempts],
                 test_cases=[a.test_cases_state for a in attempts],
                 response_ids=[a.response_id for a in attempts],

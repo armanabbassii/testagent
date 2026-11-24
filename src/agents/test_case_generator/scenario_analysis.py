@@ -53,9 +53,39 @@ from src.agents.test_case_generator.variable_dependencies import (
 )
 from src.config import LLM_MAX_OUTPUT_TOKENS
 from src.debug import DebugConfig
-from src.llm_client import LLMClient
+from src.llm_client import LLMClient, LLMResponse, truncation_message
 
 _PROMPT_PATH = Path(__file__).parent / "prompts" / "step3_scenario_analysis.md"
+
+# The provider gateway honours only the top-level enable_thinking flag.
+# Step 3 analysis is a structured extraction task; reasoning tokens consume
+# the output budget and caused length truncation on large batches.
+SCENARIO_ANALYSIS_ENABLE_THINKING = False
+
+# Large runs (e.g. 240 test cases) do not fit reliably in one prompt/response.
+# Chunk by test cases; each chunk sees its own full details plus a compact
+# index of the other case IDs so cross-case dependencies can still be named.
+SCENARIO_BATCH_SIZE = 30
+SCENARIO_MIN_BATCH_SIZE = 1
+
+# Staged output cap: try a larger cap first for complete structured JSON, then
+# fall back to the shared project cap before the compact-retry path.
+SCENARIO_STAGED_MAX_OUTPUT_TOKENS = 16_384
+
+# وقتی پاسخِ اول به سقفِ توکن خورد، همان درخواست را یکبار با یادداشتِ زیر تکرار
+# میکنیم. هیچ قسمتی از پاسخِ بریدهشده ترمیم یا پذیرفته نمیشود — فقط از مدل خواسته
+# میشود همان قرارداد را با رشتههای کوتاهتر کامل کند.
+_COMPACT_RETRY_NOTE = """
+
+OUTPUT BUDGET - THE PREVIOUS ANSWER WAS CUT OFF BEFORE IT WAS COMPLETE.
+Return the SAME JSON structure again, but much more concisely:
+- Keep every "reason", "title", "message", "evidence" and "pending_reason"
+  to at most eight words.
+- Include a "test_design" entry only for a case that truly needs a request
+  value or a response assertion; omit speculative assertions.
+- Start with { and end with }. No prose, no Markdown, no code fence.
+A complete, compact JSON object is required - an incomplete one is rejected.
+"""
 
 # مقادیرِ مجازِ اطمینان برای وابستگی‌های استنتاج‌شده
 _VALID_CONFIDENCE = ("high", "medium", "low")
@@ -1356,6 +1386,254 @@ def validate_test_design(
     return designs, clarifications
 
 
+# ── batching / resilience helpers ────────────────────────────────────────────
+
+def _is_gateway_timeout(exc: BaseException) -> bool:
+    status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+    if status == 504:
+        return True
+    response = getattr(exc, "response", None)
+    return getattr(response, "status_code", None) == 504
+
+
+def _smaller_max_tokens(max_tokens: int | None) -> int | None:
+    if max_tokens is None or max_tokens <= 8192:
+        return 8192
+    return max_tokens // 2
+
+
+def split_test_cases_for_scenario(
+    test_cases: list[dict], batch_size: int | None = None
+) -> list[list[dict]]:
+    """Split test cases into deterministic batches for Step 3 analysis."""
+    resolved = SCENARIO_BATCH_SIZE if batch_size is None else batch_size
+    size = max(SCENARIO_MIN_BATCH_SIZE, int(resolved))
+    if len(test_cases) <= size:
+        return [list(test_cases)]
+    return [list(test_cases[i : i + size]) for i in range(0, len(test_cases), size)]
+
+
+def _slim_step1_for_batch(step1_result: Any, batch_ids: set[str]) -> dict:
+    """Keep only batch test cases; preserve summary/requirements/clarifications."""
+    if not isinstance(step1_result, dict):
+        return {}
+    slim = {
+        key: value
+        for key, value in step1_result.items()
+        if key not in {"test_cases", "environment_decisions"}
+    }
+    slim["test_cases"] = [
+        case
+        for case in step1_result.get("test_cases") or []
+        if isinstance(case, dict) and _clean(case.get("id")) in batch_ids
+    ]
+    return slim
+
+
+def _slim_step2_for_batch(step2_result: Any, batch_ids: set[str]) -> dict:
+    """Keep only mappings relevant to the batch, with their operations."""
+    if not isinstance(step2_result, dict):
+        return {}
+    mappings = [
+        mapping
+        for mapping in step2_result.get("mappings") or []
+        if isinstance(mapping, dict)
+        and _clean(mapping.get("test_case_id")) in batch_ids
+    ]
+    slim: dict[str, Any] = {"mappings": mappings}
+    # Preserve clarifications that concern batch cases or are global.
+    clarifications = []
+    for item in step2_result.get("clarifications") or []:
+        if not isinstance(item, dict):
+            continue
+        case_id = _clean(item.get("test_case_id"))
+        if not case_id or case_id in batch_ids:
+            clarifications.append(item)
+    if clarifications:
+        slim["clarifications"] = clarifications
+    # Keep a compact services/operations view only if mappings don't carry
+    # embedded operation objects (legacy full shape).
+    has_embedded = any(isinstance(m.get("operation"), dict) for m in mappings)
+    if not has_embedded and isinstance(step2_result.get("services"), list):
+        wanted = {
+            operation_key(_clean((m.get("api") or {}).get("method")), _clean((m.get("api") or {}).get("path")))
+            for m in mappings
+            if isinstance(m.get("api"), dict)
+        }
+        services = []
+        for service in step2_result.get("services") or []:
+            if not isinstance(service, dict):
+                continue
+            apis = [
+                api
+                for api in service.get("apis") or []
+                if isinstance(api, dict)
+                and operation_key(_clean(api.get("method")), _clean(api.get("path"))) in wanted
+            ]
+            if apis:
+                slim_service = {k: v for k, v in service.items() if k != "apis"}
+                slim_service["apis"] = apis
+                services.append(slim_service)
+        if services:
+            slim["services"] = services
+    return slim
+
+
+def _global_case_index(test_cases: list[dict], batch_ids: set[str]) -> str:
+    """Compact index of all cases so batch analysis can reference cross-batch IDs."""
+    lines = [
+        "GLOBAL TEST CASE INDEX (all IDs exist; full details for this batch only):"
+    ]
+    for case in test_cases:
+        case_id = _clean(case.get("id"))
+        if not case_id:
+            continue
+        title = _clean(case.get("title"))
+        marker = " [THIS BATCH]" if case_id in batch_ids else ""
+        lines.append(f"- {case_id}{marker}: {title}")
+    return "\n".join(lines)
+
+
+def _merge_unique_clarifications(
+    *groups: list[Clarification],
+) -> list[Clarification]:
+    seen: set[tuple[str, str, str]] = set()
+    merged: list[Clarification] = []
+    for group in groups:
+        for item in group:
+            key = (
+                _clean(item.get("type")),
+                _clean(item.get("test_case_id")),
+                _clean(item.get("message")),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+    return merged
+
+
+def _merge_scenario_results(
+    results: list[tuple[list[Scenario], list[ExecutionStep], list[DataDependency], list[Clarification], list[TestDesign]]],
+    known_ids: list[str],
+) -> tuple[list[Scenario], list[ExecutionStep], list[DataDependency], list[Clarification], list[TestDesign]]:
+    """Deterministically merge per-batch Step 3 results."""
+    all_scenarios: list[Scenario] = []
+    steps_by_case: dict[str, ExecutionStep] = {}
+    deps: list[DataDependency] = []
+    clarifications: list[Clarification] = []
+    designs_by_case: dict[str, TestDesign] = {}
+
+    for scenarios, steps, dependencies, notes, designs in results:
+        all_scenarios.extend(scenarios)
+        for step in steps:
+            case_id = _clean(step.get("test_case_id"))
+            if case_id and case_id not in steps_by_case:
+                steps_by_case[case_id] = step
+        deps.extend(dependencies)
+        clarifications.extend(notes)
+        for design in designs:
+            case_id = _clean(design.get("test_case_id"))
+            if case_id and case_id not in designs_by_case:
+                designs_by_case[case_id] = design
+
+    # Renumber scenarios deterministically, preserving first-seen order.
+    renumbered_scenarios: list[Scenario] = []
+    for idx, scenario in enumerate(all_scenarios, start=1):
+        renumbered_scenarios.append(
+            Scenario(
+                id=f"SC-{idx:03d}",
+                title=_clean(scenario.get("title")) or f"Scenario {idx}",
+                test_case_ids=list(dict.fromkeys(scenario.get("test_case_ids") or [])),
+                reason=_clean(scenario.get("reason")) or "Merged from batch analysis.",
+            )
+        )
+
+    # Dedupe dependencies by semantic key; keep first.
+    seen_deps: set[tuple] = set()
+    merged_deps: list[DataDependency] = []
+    for dep in deps:
+        src = dep.get("source") or {}
+        targets = tuple(
+            sorted(
+                (
+                    _clean(t.get("test_case_id")),
+                    _clean(t.get("location")),
+                    _clean(t.get("parameter")),
+                )
+                for t in dep.get("targets") or []
+                if isinstance(t, dict)
+            )
+        )
+        key = (
+            _clean(dep.get("variable_name")),
+            _clean(src.get("test_case_id")),
+            _clean(src.get("location")),
+            _clean(src.get("path")),
+            targets,
+            _clean(dep.get("scope")),
+            bool(dep.get("required")),
+            _clean(dep.get("origin")),
+        )
+        if key in seen_deps:
+            continue
+        seen_deps.add(key)
+        merged_deps.append(dep)
+
+    # Ensure every known case has an execution step; preserve declared deps.
+    all_case_ids = [case_id for case_id in known_ids if case_id]
+    deps_by_case: dict[str, list[str]] = {}
+    for case_id in all_case_ids:
+        existing = steps_by_case.get(case_id)
+        depends_on = list(dict.fromkeys(existing.get("depends_on") or [])) if existing else []
+        deps_by_case[case_id] = [d for d in depends_on if d in set(all_case_ids) and d != case_id]
+
+    # Stable topological order; include data-dependency edges. If cycles remain,
+    # keep known_ids order and let global validation report the cycle explicitly.
+    indegree: dict[str, int] = {case_id: 0 for case_id in all_case_ids}
+    children: dict[str, set[str]] = {case_id: set() for case_id in all_case_ids}
+    for case_id, depends_on in deps_by_case.items():
+        for dep in depends_on:
+            if dep in children and case_id in indegree and dep != case_id:
+                if case_id not in children[dep]:
+                    children[dep].add(case_id)
+                    indegree[case_id] += 1
+    for dep in merged_deps:
+        source = _clean((dep.get("source") or {}).get("test_case_id"))
+        if source not in indegree:
+            continue
+        for target in dep.get("targets") or []:
+            target_id = _clean(target.get("test_case_id")) if isinstance(target, dict) else ""
+            if target_id not in indegree or target_id == source:
+                continue
+            if target_id not in children[source]:
+                children[source].add(target_id)
+                indegree[target_id] += 1
+
+    ready = [case_id for case_id in all_case_ids if indegree[case_id] == 0]
+    ordered: list[str] = []
+    while ready:
+        current = ready.pop(0)
+        ordered.append(current)
+        for nxt in sorted(children[current], key=lambda x: all_case_ids.index(x)):
+            indegree[nxt] -= 1
+            if indegree[nxt] == 0:
+                ready.append(nxt)
+                ready.sort(key=lambda x: all_case_ids.index(x))
+    if len(ordered) != len(all_case_ids):
+        ordered = all_case_ids
+
+    final_steps = [
+        ExecutionStep(test_case_id=case_id, order=i, depends_on=deps_by_case.get(case_id, []))
+        for i, case_id in enumerate(ordered, start=1)
+    ]
+
+    merged_clarifications = _merge_unique_clarifications(clarifications)
+    merged_designs = [designs_by_case[cid] for cid in known_ids if cid in designs_by_case]
+
+    return renumbered_scenarios, final_steps, merged_deps, merged_clarifications, merged_designs
+
+
 # ── عاملِ تحلیل ──────────────────────────────────────────────────────────────
 
 class ScenarioAnalysisAgent:
@@ -1402,48 +1680,306 @@ class ScenarioAnalysisAgent:
         except VariableInstructionError as exc:
             raise ScenarioAnalysisError(str(exc)) from exc
 
-        system_prompt, user_message = build_prompt(
-            self._prompt_path, step1_result, step2_result
-        )
+        known_ids = [_clean(case.get("id")) for case in test_cases if isinstance(case, dict)]
+        batches = split_test_cases_for_scenario(test_cases)
+
         self._log.info(
             "شروع تحلیلِ سناریو و وابستگی",
             user_id=user_id,
             test_cases=len(test_cases),
-        )
-        self._log.trace(
-            "prompt تحلیلِ سناریو ساخته شد",
-            system_chars=len(system_prompt),
-            user_chars=len(user_message),
+            requested_variables=len(requested),
+            batches=len(batches),
+            batch_size=SCENARIO_BATCH_SIZE,
         )
 
         llm = LLMClient(user_id=user_id, agent_name=self.name)
-        raw = llm.chat(
-            user_message=user_message,
-            system_prompt=system_prompt,
-            temperature=self._temperature,
-            max_tokens=self._max_tokens,
+
+        if len(batches) == 1:
+            scenarios, steps, dependencies, clarifications, test_design = self._analyze_batch(
+                llm,
+                step1_result=step1_result,
+                step2_result=step2_result,
+                test_cases=test_cases,
+                requested=requested,
+                batch_no=1,
+                batch_total=1,
+            )
+            self.last_test_design = test_design
+            return scenarios, steps, dependencies, clarifications
+
+        batch_results: list[
+            tuple[
+                list[Scenario],
+                list[ExecutionStep],
+                list[DataDependency],
+                list[Clarification],
+                list[TestDesign],
+            ]
+        ] = []
+        queue: list[list[dict]] = list(batches)
+        index = 0
+        while index < len(queue):
+            batch_cases = queue[index]
+            batch_ids = {
+                _clean(case.get("id")) for case in batch_cases if isinstance(case, dict)
+            }
+            batch_requested = []
+            extra_ids: set[str] = set()
+            for item in requested:
+                source_id = _clean(item.get("source_test_case_id"))
+                consumer_ids = {
+                    _clean(c.get("test_case_id"))
+                    for c in item.get("consumers") or []
+                    if isinstance(c, dict)
+                }
+                if source_id in batch_ids or batch_ids & consumer_ids:
+                    batch_requested.append(item)
+                    extra_ids.add(source_id)
+                    extra_ids |= consumer_ids
+            relevant_ids = batch_ids | {i for i in extra_ids if i}
+            slim_step1 = _slim_step1_for_batch(step1_result, relevant_ids)
+            slim_step2 = _slim_step2_for_batch(step2_result, relevant_ids)
+            try:
+                batch_results.append(
+                    self._analyze_batch(
+                        llm,
+                        step1_result=slim_step1,
+                        step2_result=slim_step2,
+                        test_cases=test_cases,
+                        requested=batch_requested,
+                        batch_no=index + 1,
+                        batch_total=len(queue),
+                        batch_case_ids=batch_ids,
+                        validation_step2_result=step2_result,
+                    )
+                )
+                index += 1
+            except ScenarioAnalysisError as exc:
+                msg = str(exc)
+                can_split = len(batch_cases) > SCENARIO_MIN_BATCH_SIZE
+                is_token_limit = "output token limit" in msg.lower() or "truncated" in msg.lower()
+                if not can_split or not is_token_limit:
+                    raise
+                mid = max(SCENARIO_MIN_BATCH_SIZE, len(batch_cases) // 2)
+                left, right = batch_cases[:mid], batch_cases[mid:]
+                if not left or not right:
+                    raise
+                self._log.warning(
+                    "scenario batch truncated — splitting adaptively",
+                    batch=index + 1,
+                    batches=len(queue),
+                    batch_cases=len(batch_cases),
+                    sub_batches=2,
+                )
+                queue[index : index + 1] = [left, right]
+
+        scenarios, steps, dependencies, clarifications, test_design = _merge_scenario_results(
+            batch_results, known_ids
         )
-        self._log.trace("پاسخ LLM دریافت شد", response_chars=len(raw or ""))
 
-        try:
-            data = extract_json_object(raw)
-        except JsonExtractionError as exc:
-            raise ScenarioAnalysisError(str(exc)) from exc
-
+        merged_payload: dict[str, Any] = {
+            "scenarios": scenarios,
+            "execution_order": steps,
+            "data_dependencies": dependencies,
+            "clarifications": clarifications,
+            "test_design": test_design,
+        }
         scenarios, steps, dependencies, clarifications = validate_scenario_payload(
-            data,
+            merged_payload,
             test_cases=test_cases,
             step2_result=step2_result,
             requested=requested,
         )
         self.last_test_design, design_notes = validate_test_design(
-            data,
+            merged_payload,
             test_cases=test_cases,
             step2_result=step2_result,
             dependencies=dependencies,
         )
         clarifications.extend(design_notes)
         return scenarios, steps, dependencies, clarifications
+
+    def _chat(
+        self,
+        llm: LLMClient,
+        *,
+        system_prompt: str,
+        user_message: str,
+        max_tokens: int | None,
+        batch_no: int,
+        batch_total: int,
+    ) -> str | LLMResponse:
+        where: dict[str, Any] = {
+            "batch": batch_no,
+            "batches": batch_total,
+            "max_tokens": max_tokens,
+        }
+        try:
+            return llm.chat(
+                user_message=user_message,
+                system_prompt=system_prompt,
+                temperature=self._temperature,
+                max_tokens=max_tokens,
+                enable_thinking=SCENARIO_ANALYSIS_ENABLE_THINKING,
+            )
+        except Exception as exc:
+            if not _is_gateway_timeout(exc):
+                raise
+            retry_tokens = _smaller_max_tokens(max_tokens)
+            self._log.warning(
+                "gateway timeout in scenario analysis — retrying with smaller output limit",
+                **where,
+                retry_max_tokens=retry_tokens,
+            )
+            return llm.chat(
+                user_message=user_message,
+                system_prompt=system_prompt,
+                temperature=self._temperature,
+                max_tokens=retry_tokens,
+                enable_thinking=SCENARIO_ANALYSIS_ENABLE_THINKING,
+            )
+
+    def _analyze_batch(
+        self,
+        llm: LLMClient,
+        *,
+        step1_result: Any,
+        step2_result: Any,
+        test_cases: list[dict],
+        requested: list[RequestedVariable],
+        batch_no: int,
+        batch_total: int,
+        batch_case_ids: set[str] | None = None,
+        validation_step2_result: Any = None,
+    ) -> tuple[
+        list[Scenario],
+        list[ExecutionStep],
+        list[DataDependency],
+        list[Clarification],
+        list[TestDesign],
+    ]:
+        validation_step2 = (
+            step2_result if validation_step2_result is None else validation_step2_result
+        )
+        system_prompt, user_message = build_prompt(
+            self._prompt_path, step1_result, step2_result
+        )
+        if batch_total > 1 and batch_case_ids is not None:
+            index = _global_case_index(test_cases, batch_case_ids)
+            user_message = (
+                f"{index}\n\n"
+                "This is a partial analysis batch. Return the same JSON structure, "
+                "but include only scenarios/execution_order/data_dependencies/test_design "
+                "entries relevant to test cases marked [THIS BATCH]. You may reference "
+                "other existing test case IDs in depends_on/targets when needed.\n\n"
+                f"{user_message}"
+            )
+
+        self._log.trace(
+            "prompt تحلیلِ سناریو ساخته شد",
+            batch=batch_no,
+            batches=batch_total,
+            system_chars=len(system_prompt),
+            user_chars=len(user_message),
+        )
+
+        caps: list[int | None]
+        if self._max_tokens is not None:
+            caps = [self._max_tokens]
+        else:
+            caps = [SCENARIO_STAGED_MAX_OUTPUT_TOKENS, LLM_MAX_OUTPUT_TOKENS]
+            deduped: list[int | None] = []
+            for cap in caps:
+                if cap not in deduped:
+                    deduped.append(cap)
+            caps = deduped
+
+        last_truncation: str | None = None
+        raw: str | LLMResponse | None = None
+        for cap in caps:
+            raw = self._chat(
+                llm,
+                system_prompt=system_prompt,
+                user_message=user_message,
+                max_tokens=cap,
+                batch_no=batch_no,
+                batch_total=batch_total,
+            )
+            truncated = truncation_message(raw)
+            if not truncated:
+                last_truncation = None
+                break
+            last_truncation = truncated
+            self._log.warning(
+                "پاسخِ تحلیلِ سناریو بریده شد؛ تلاش با سقف/درخواستِ فشرده‌تر",
+                batch=batch_no,
+                batches=batch_total,
+                max_tokens=cap,
+                response_chars=len(raw or ""),
+                reasoning_tokens=getattr(raw, "reasoning_tokens", None),
+            )
+
+        if last_truncation:
+            raw = self._chat(
+                llm,
+                system_prompt=system_prompt,
+                user_message=user_message + _COMPACT_RETRY_NOTE,
+                max_tokens=caps[-1],
+                batch_no=batch_no,
+                batch_total=batch_total,
+            )
+            truncated = truncation_message(raw)
+            if truncated:
+                raise ScenarioAnalysisError(
+                    "The compact Scenario Analysis retry also reached the output "
+                    f"token limit. {truncated}"
+                )
+
+        try:
+            data = extract_json_object(raw)
+        except JsonExtractionError as exc:
+            raise ScenarioAnalysisError(str(exc)) from exc
+
+        validation_data = data
+        present_ids: set[str] | None = None
+        if batch_total > 1 and isinstance(data, dict):
+            # Allow cross-batch depends_on references by adding stub entries for
+            # known IDs not present in this batch's execution_order.
+            known_id_set = {
+                _clean(case.get("id")) for case in test_cases if isinstance(case, dict)
+            }
+            raw_order = data.get("execution_order")
+            if isinstance(raw_order, list):
+                present_ids = {
+                    _clean(item.get("test_case_id"))
+                    for item in raw_order
+                    if isinstance(item, dict)
+                }
+                stubs = [
+                    {"test_case_id": case_id, "order": 10_000 + i, "depends_on": []}
+                    for i, case_id in enumerate(sorted(known_id_set - present_ids), start=1)
+                    if case_id
+                ]
+                if stubs:
+                    validation_data = {**data, "execution_order": [*raw_order, *stubs]}
+
+        scenarios, steps, dependencies, clarifications = validate_scenario_payload(
+            validation_data,
+            test_cases=test_cases,
+            step2_result=validation_step2,
+            requested=requested,
+        )
+        if present_ids is not None:
+            keep = present_ids | (batch_case_ids or set())
+            steps = [step for step in steps if _clean(step.get("test_case_id")) in keep]
+        test_design, design_notes = validate_test_design(
+            data,
+            test_cases=test_cases,
+            step2_result=validation_step2,
+            dependencies=dependencies,
+        )
+        clarifications.extend(design_notes)
+        return scenarios, steps, dependencies, clarifications, test_design
 
 
 class Step3ScenarioAnalysisGenerator:

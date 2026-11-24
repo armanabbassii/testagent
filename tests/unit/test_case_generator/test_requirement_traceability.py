@@ -146,12 +146,14 @@ class TestTraceability:
         # every case is traced, so no warning key is added
         assert "traceability_warnings" not in result
 
-    def test_an_implementation_requirement_alone_does_not_justify_a_test_case(self):
+    def test_an_implementation_requirement_alone_is_a_traceability_warning(self):
         case = _case(
             "TC-001", "Caller without permission is rejected", "negative", requirement_refs=["R3"]
         )
-        with pytest.raises(TaskAnalysisError, match="implementation requirement"):
-            validate_analysis(_payload([case], requirements=_requirements()))
+        result = validate_analysis(_payload([case], requirements=_requirements()))
+        warnings = result.get("traceability_warnings") or []
+        assert any("implementation requirement" in w for w in warnings)
+        assert result["test_cases"][0]["requirement_refs"] == ["R3"]
 
     def test_the_implementation_requirement_stays_traceable(self):
         case = _case("TC-001", "List items", requirement_refs=["R1", "R3"])

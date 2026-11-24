@@ -12,7 +12,7 @@ executable test case details.
 You will receive:
 
 1. The Task Description
-2. A JSON array of planned test cases (id, title, type, priority, auth_intent, related_service)
+2. A JSON array of planned test cases (id, title, type, priority, auth_intent, related_service, requirement_refs)
 
 For EVERY planned test case in the array, produce:
 
@@ -27,13 +27,13 @@ STRICT CONTRACT
 
 - Return exactly ONE detail object for EVERY planned test case.
 - Copy each id exactly. Do not rename, renumber, merge, split, add, or drop test cases.
-- Do not change the title, type, priority, auth_intent, related_service,
-  requirement_refs, checks or input_intent. They are already fixed by the plan.
-- The expected_result must describe exactly what the planned checks verify —
-  field presence or absence, values, list size, pagination or rejection — and
-  must not contradict them or add checks the plan does not contain.
-- When the plan records an input_intent value (for example a default page
-  size), the steps must send that value explicitly.
+- Do not change the title, type, priority, auth_intent, related_service or
+  requirement_refs. They are already fixed by the plan.
+- The expected_result must state precisely the observable behavior the traced
+  requirement asks for — field presence or absence, values, list size,
+  pagination or rejection — without inventing extra guarantees.
+- The steps must use the exact input values the task states (for example a
+  default page size). Derive other values from the API contract; never guess.
 - Do not introduce a test case that is not in the provided plan.
 - Do not return an empty array.
 

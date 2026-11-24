@@ -1,6 +1,7 @@
 """تست‌های LLMClient."""
 
 import pytest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from src.llm_client import LLMClient
 from openai.types.chat import ChatCompletion
@@ -32,6 +33,34 @@ class TestLLMClientInit:
         assert isinstance(client.model, str)
 
 
+class TestLLMClientTimeout:
+    """فقط Step 1 به SDK ``timeout=None`` میدهد؛ بقیه قدمها پیشفرض SDK را دارند."""
+
+    @staticmethod
+    def _construct(**kwargs):
+        with patch("src.llm_client.OpenAI") as openai_cls, patch(
+            "src.llm_client._make_http_client"
+        ):
+            LLMClient(user_id="u", agent_name="any-agent", **kwargs)
+        return openai_cls.call_args.kwargs
+
+    def test_default_client_does_not_change_timeout(self):
+        assert "timeout" not in self._construct()
+
+    def test_disable_timeout_passes_none_to_openai(self):
+        assert self._construct(disable_timeout=True)["timeout"] is None
+
+    def test_disable_timeout_can_be_combined_with_max_retries(self):
+        kwargs = self._construct(max_retries=0, disable_timeout=True)
+        assert kwargs["max_retries"] == 0
+        assert kwargs["timeout"] is None
+
+    @pytest.mark.parametrize("value", [0, 1, "true", None])
+    def test_disable_timeout_rejects_non_booleans(self, value):
+        with pytest.raises(ValueError, match="disable_timeout"):
+            self._construct(disable_timeout=value)
+
+
 class TestLLMClientChat:
     def test_chat_returns_content(self, llm_client):
         client, mock_inner = llm_client
@@ -60,6 +89,34 @@ class TestLLMClientChat:
         mock_inner.chat.completions.create.return_value.choices[0].message.content = "ok"
         client.chat("hello", max_tokens=512)
         assert mock_inner.chat.completions.create.call_args[1]["max_tokens"] == 512
+
+    def test_default_chat_sends_no_reasoning_control(self, llm_client):
+        client, mock_inner = llm_client
+        mock_inner.chat.completions.create.return_value.choices[0].message.content = "ok"
+        client.chat("hello")
+        assert "extra_body" not in mock_inner.chat.completions.create.call_args.kwargs
+
+    def test_enable_thinking_false_is_sent_as_a_top_level_body_key(self, llm_client):
+        client, mock_inner = llm_client
+        mock_inner.chat.completions.create.return_value.choices[0].message.content = "ok"
+        client.chat("hello", enable_thinking=False)
+        assert mock_inner.chat.completions.create.call_args.kwargs["extra_body"] == {
+            "enable_thinking": False
+        }
+
+    def test_enable_thinking_true_is_also_forwarded(self, llm_client):
+        client, mock_inner = llm_client
+        mock_inner.chat.completions.create.return_value.choices[0].message.content = "ok"
+        client.chat("hello", enable_thinking=True)
+        assert mock_inner.chat.completions.create.call_args.kwargs["extra_body"] == {
+            "enable_thinking": True
+        }
+
+    @pytest.mark.parametrize("value", [0, 1, "false", [], {}])
+    def test_invalid_enable_thinking_is_rejected(self, llm_client, value):
+        client, _ = llm_client
+        with pytest.raises(ValueError, match="enable_thinking"):
+            client.chat("hello", enable_thinking=value)
 
 
 class TestLLMClientStreamChat:
@@ -132,6 +189,14 @@ class TestResponseLogging:
 
         assert client.chat("hi").response_id == "chatcmpl-123"
 
+    def test_reasoning_tokens_are_captured_from_usage_details(self, llm_client):
+        client, mock_inner = llm_client
+        completion = self._completion()
+        completion.usage.completion_tokens_details = SimpleNamespace(reasoning_tokens=4096)
+        mock_inner.chat.completions.create.return_value = completion
+
+        assert client.chat("hi").reasoning_tokens == 4096
+
     def test_a_missing_or_non_string_id_becomes_empty(self, llm_client):
         client, mock_inner = llm_client
         mock_inner.chat.completions.create.return_value.choices[0].message.content = "x"
@@ -165,6 +230,7 @@ class TestResponseLogging:
             "prompt_tokens": 11,
             "completion_tokens": 7,
             "total_tokens": 18,
+            "reasoning_tokens": None,
             "max_tokens": 64,
             "content_chars": len('{"answer": "VISIBLE-CONTENT-42"}'),
         }

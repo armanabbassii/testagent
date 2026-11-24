@@ -347,11 +347,19 @@ Conflicts with the documented contract:
 OUTPUT FORMAT
 ==================================================
 
-Return ONLY valid JSON.
+Your entire response must be exactly one JSON object, and nothing else.
 
-Do not return Markdown.
-
-Do not wrap the JSON in ```json.
+- Start your response with the character { and end it with the character }.
+- No preamble. No planning. No thinking out loud. No self-correction. No summary.
+- Do not write anything like "I will generate the JSON now", "Here is the result"
+  or "[Output Generation] -> JSON string.". Those sentences make the response
+  unparsable.
+- No comments, no code fences and no text before or after the JSON.
+- Be concise: keep "reason", "title", "message", "evidence" and "pending_reason"
+  to one short factual clause. A verbose response can be cut off before the
+  JSON is complete, and an incomplete JSON object is rejected as a whole.
+- Every string value must be enclosed in double quotes — including "reason",
+  "message" and "evidence". A bare sentence as a value is invalid JSON.
 
 The ids, field names and operations in the examples below are placeholders.
 Always use the exact test case ids from the STEP 1 RESULT, and only operations,

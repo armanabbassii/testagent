@@ -10,7 +10,6 @@ from __future__ import annotations
 import pytest
 
 from src.agents.test_case_generator.host_selection import (
-    HOST_CONFLICT,
     HOST_NEEDS_REVIEW,
     HOST_RESOLVED,
     HostResolutionError,
@@ -51,7 +50,8 @@ def _step1(accepted=(), rejected=()) -> dict:
             {
                 "id": f"ENV-{n}",
                 "status": "REJECTED",
-                "rejection": {"code": "EVIDENCE_NOT_FOUND", "message": "not found"},
+                "rejection": {"code": "MISSING_SERVICE", "message": "not found"},
+                "evidence": {"span": [0, 1], "original": "x", "as_returned": "x"},
                 **item,
             }
             for n, item in enumerate(rejected, start=len(accepted) + 1)
@@ -172,18 +172,21 @@ class TestLinking:
 
 
 class TestConflicts:
-    def test_a_same_scope_service_conflict_affects_only_that_service(self):
+    def test_a_same_scope_normal_and_vdi_resolve_to_vdi_by_rule(self):
+        """قاعدهٔ کاربر: پیش‌فرض base_url؛ اگر VDI صریح گفته شد، base_url_vdi."""
         result, by_case = _resolve([_service("vdi", *ADMIN_POST), _service("normal", *ADMIN_POST)])
-        assert by_case["TC-001"]["host_status"] == HOST_CONFLICT
-        assert "variable" not in by_case["TC-001"]
-        assert by_case["TC-001"]["review_causes"][0]["decision_ids"] == ["ENV-1", "ENV-2"]
+        assert by_case["TC-001"]["host_status"] == HOST_RESOLVED
+        assert by_case["TC-001"]["variable"] == "base_url_vdi"
+        assert by_case["TC-001"]["basis"] == "service"
+        assert by_case["TC-001"]["decision_ids"] == ["ENV-1"]
         assert by_case["TC-002"]["host_status"] == HOST_RESOLVED
-        assert result["issue_review"]["status"] == "NEEDS_REVIEW"
-        assert any("TC-001" in text for text in result["clarifications"])
+        assert result["issue_review"]["status"] == "NONE"
 
-    def test_a_task_level_conflict_spares_cases_with_their_own_decision(self):
+    def test_task_level_vdi_wins_over_task_level_normal_by_rule(self):
+        """قاعدهٔ کاربر: اگر VDI صریح گفته شد، base_url_vdi."""
         _, by_case = _resolve([_task("vdi"), _task("normal"), _service("normal", *REPORT_GET)])
-        assert by_case["TC-001"]["host_status"] == HOST_CONFLICT
+        assert by_case["TC-001"]["host_status"] == HOST_RESOLVED
+        assert by_case["TC-001"]["variable"] == "base_url_vdi"
         assert by_case["TC-003"]["host_status"] == HOST_RESOLVED
         assert by_case["TC-003"]["variable"] == "base_url"
 
@@ -209,9 +212,9 @@ class TestRejected:
         assert "variable" not in by_case["TC-001"]
         assert by_case["TC-003"]["host_status"] == HOST_RESOLVED
 
-    def test_a_rejected_statement_holds_a_case_even_with_a_valid_decision(self):
+    def test_a_rejected_vdi_statement_holds_a_case_even_with_a_valid_decision(self):
         _, by_case = _resolve(
-            [_service("vdi", *ADMIN_POST)], rejected=[_service("normal", *ADMIN_POST)]
+            [_service("vdi", *ADMIN_POST)], rejected=[_service("vdi", *ADMIN_POST)]
         )
         assert by_case["TC-001"]["host_status"] == HOST_NEEDS_REVIEW
 
@@ -239,21 +242,23 @@ class TestRejected:
         assert result["issue_review"]["status"] == "NEEDS_REVIEW"
         assert any(reason["kind"] == "REJECTED" for reason in result["issue_review"]["reasons"])
 
-    def test_no_rejected_or_unmatched_statement_ever_yields_a_silent_default(self):
+    def test_rejected_normal_statement_does_not_block_default_host(self):
+        """normal معادل پیش‌فرض است؛ ردشدن آن نمی‌تواند میزبان را عوض کند."""
         _, by_case = _resolve(rejected=[_task("normal")])
-        assert all(item["host_status"] == HOST_NEEDS_REVIEW for item in by_case.values())
-        assert all("variable" not in item for item in by_case.values())
+        assert all(item["host_status"] == HOST_RESOLVED for item in by_case.values())
+        assert all(item["variable"] == "base_url" for item in by_case.values())
 
 
 class TestStatusPriority:
-    def test_conflict_outranks_needs_review_and_all_causes_are_kept(self):
+    def test_rejected_vdi_still_blocks_even_when_normal_vdi_resolves_by_rule(self):
+        """VDI صریح بر normal مقدم است، ولی تصمیم ردشده‌ی VDI باید review بماند."""
         _, by_case = _resolve(
             [_service("vdi", *ADMIN_POST), _service("normal", *ADMIN_POST)],
             rejected=[_service("vdi", *ADMIN_POST)],
         )
         item = by_case["TC-001"]
-        assert item["host_status"] == HOST_CONFLICT
-        assert [cause["kind"] for cause in item["review_causes"]] == ["CONFLICT", "REJECTED"]
+        assert item["host_status"] == HOST_NEEDS_REVIEW
+        assert [cause["kind"] for cause in item["review_causes"]] == ["REJECTED"]
 
     def test_resolution_is_deterministic(self):
         decisions = [_task("vdi"), _service("normal", *REPORT_GET)]

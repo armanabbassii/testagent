@@ -808,7 +808,10 @@ class TestMalformedJsonRetry:
         message = str(excinfo.value)
         assert "output token limit" in message
         assert "malformed model output" not in message
-        assert mock_cls.return_value.chat.call_count == 1
+        # Truncation triggers cap escalation / adaptive split, never malformed-JSON retry.
+        assert mock_cls.return_value.chat.call_count >= 2
+        for call in mock_cls.return_value.chat.call_args_list:
+            assert "CORRECTION REQUIRED" not in call.kwargs.get("user_message", "")
 
     def test_a_malformed_second_batch_is_retried_and_every_case_survives(self):
         """همان شکستِ واقعی: دسته‌ی دوم نامعتبر است، تلاشِ دوم کامل است."""

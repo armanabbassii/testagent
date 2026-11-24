@@ -1,16 +1,16 @@
 """
-سقفِ توکنِ خروجی — قدم اول هیچ سقفی نمی‌فرستد، قدم‌های دیگر پیش‌فرضِ مشترکِ ۸۱۹۲
+سقفِ توکنِ خروجی — Direct سقفِ ۸۱۹۲ و مرحلهها سقفِ ۱۶۳۸۴ میفرستند
 
 Task Analysis:
-    * برنامه هیچ سقفِ توکنِ خروجی‌ای اعمال نمی‌کند: همه‌ی فراخوانی‌ها (یک‌مرحله‌ای،
-      برنامه، دسته‌های گسترش) ``max_tokens=None`` می‌دهند و LLMClient کلید را از
-      بدنه‌ی درخواست حذف می‌کند — نه ``"max_tokens": null`` و نه هیچ عددِ جایگزین.
-    * هیچ متغیرِ محیطی (LLM_MAX_OUTPUT_TOKENS، LLM_MAX_OUTPUT_TOKENS_TASK_ANALYSIS)
-      این را عوض نمی‌کند.
-    * بریدگی از سمتِ ارائه‌دهنده همچنان fail-closed است.
-
-قدم‌های دیگر (نگاشتِ API، تحلیلِ سناریو، تحلیلِ منابع) همان LLM_MAX_OUTPUT_TOKENS
-(پیش‌فرض ۸۱۹۲) را دارند.
+    * Direct with an explicit 8192 cap, so an oversized response quickly
+      falls back to staged generation.
+    * The plan and expansion batches take the explicit
+      STAGED_MAX_OUTPUT_TOKENS (16384) cap. The provider's 4096 default was
+      not enough for the compact plan on medium tasks and broke Step 1.
+      An explicit max_tokens constructor argument overrides it.
+    * No environment variable (LLM_MAX_OUTPUT_TOKENS, LLM_MAX_OUTPUT_TOKENS_TASK_ANALYSIS)
+      changes these limits.
+    * Provider-side truncation still fails closed.
 
 هیچ فراخوانیِ واقعیِ LLM انجام نمی‌شود: یا LLMClient ماک است یا OpenAI SDKِ واقعی
 با ``httpx.MockTransport``.
@@ -34,6 +34,7 @@ from src.agents.test_case_generator.source_semantics import SemanticSourceAnalyz
 from src.agents.test_case_generator.task_analysis import (
     DIRECT_MAX_OUTPUT_TOKENS,
     LOW_OUTPUT_LIMIT_WARNING_THRESHOLD,
+    STAGED_MAX_OUTPUT_TOKENS,
     TaskAnalysisError,
     TaskAnalysisGenerator,
 )
@@ -219,7 +220,7 @@ class TestTaskAnalysisOutputLimits:
     def test_defaults(self):
         generator = TaskAnalysisGenerator()
         assert generator._direct_max_tokens == DIRECT_MAX_OUTPUT_TOKENS == 8192
-        assert generator._max_tokens is None
+        assert generator._max_tokens == STAGED_MAX_OUTPUT_TOKENS == 16384
 
     def test_the_single_call_uses_the_direct_cap(self):
         with patch(_PATCH) as mock_cls:
@@ -229,7 +230,7 @@ class TestTaskAnalysisOutputLimits:
         assert len(result["test_cases"]) == 2
         assert mock_cls.return_value.chat.call_args.kwargs["max_tokens"] == 8192
 
-    def test_plan_and_every_batch_do_not_inherit_the_direct_cap(self):
+    def test_plan_and_every_batch_use_the_staged_cap_not_the_direct_cap(self):
         calls: list[dict] = []
         with patch(_PATCH) as mock_cls:
             mock_cls.return_value.chat.side_effect = _staged_responder(calls)
@@ -239,8 +240,8 @@ class TestTaskAnalysisOutputLimits:
         assert len(result["test_cases"]) == 20
         assert [_stage(call) for call in calls] == ["single", "plan"] + ["details"] * 3
         assert calls[0]["max_tokens"] == 8192
-        # صریحاً None — نه حذفِ آرگومان، که پیش‌فرضِ ۱۰۲۴ِ chat را فعال می‌کرد.
-        assert all(_passes_none(call) for call in calls[1:])
+        # Stage calls take their own explicit cap, not the provider's 4096 default.
+        assert all(call["max_tokens"] == STAGED_MAX_OUTPUT_TOKENS for call in calls[1:])
 
     def test_the_direct_cap_can_be_removed_or_changed_without_touching_the_others(self):
         for direct, expected in ((None, None), (4096, 4096)):
@@ -249,7 +250,7 @@ class TestTaskAnalysisOutputLimits:
                 mock_cls.return_value.chat.side_effect = _staged_responder(calls, planned=3)
                 TaskAnalysisGenerator(direct_max_tokens=direct).generate("Add vouchers", "u")
             assert calls[0]["max_tokens"] == expected
-            assert all(_passes_none(call) for call in calls[1:])
+            assert all(call["max_tokens"] == STAGED_MAX_OUTPUT_TOKENS for call in calls[1:])
 
     @pytest.mark.parametrize("value", [0, -1, True, 1.5, "8192"])
     def test_an_invalid_direct_cap_is_rejected(self, value):
@@ -274,7 +275,7 @@ class TestTaskAnalysisOutputLimits:
 
         assert [_stage(call) for call in calls] == ["single", "plan", "details"]
         assert calls[0]["max_tokens"] == 8192
-        assert all(_passes_none(call) for call in calls[1:])
+        assert all(call["max_tokens"] == STAGED_MAX_OUTPUT_TOKENS for call in calls[1:])
 
     def test_no_low_limit_warning_is_logged(self):
         log = MagicMock()
@@ -322,7 +323,39 @@ class TestProviderTruncationStillFailsClosed:
         assert [_stage(call) for call in calls] == ["single", "plan"]
         assert "compact test case plan also reached the output token limit" in message
         assert "No partial test case list was used" in message
-        _assert_names_the_provider_limit(message)
+        _assert_names_the_staged_cap(message)
+
+    def test_a_truncated_plan_after_a_504_retry_names_the_retry_cap(self):
+        """پیامِ بریدگی باید سقفِ واقعیِ retry را بگوید، نه «هیچ سقفی فرستاده نشد»."""
+        calls: list[dict] = []
+        plan_calls = 0
+
+        def gateway_504() -> RuntimeError:
+            exc = RuntimeError("LLM endpoint returned HTTP 504")
+            exc.status_code = 504
+            return exc
+
+        def respond(**kwargs):
+            nonlocal plan_calls
+            calls.append(kwargs)
+            if _stage(kwargs) == "single":
+                return _truncated()
+            plan_calls += 1
+            if plan_calls == 1:
+                raise gateway_504()
+            return _truncated(4096)
+
+        with patch(_PATCH) as mock_cls:
+            mock_cls.return_value.chat.side_effect = respond
+            with pytest.raises(TaskAnalysisError) as exc_info:
+                TaskAnalysisGenerator().generate("Add vouchers", "user-1")
+
+        message = str(exc_info.value)
+        assert "compact test case plan also reached the output token limit" in message
+        assert "8192 tokens" in message
+        assert "HTTP 504" in message
+        assert "output caps actually sent were" in message
+        assert "does not impose an output token limit" not in message
 
     def test_a_truncated_expansion_batch_fails_without_partial_results(self):
         calls: list[dict] = []
@@ -345,15 +378,15 @@ class TestProviderTruncationStillFailsClosed:
         message = str(exc_info.value)
         assert "planned test cases 9-16 of 20" in message
         assert "No partial result can be used" in message
-        _assert_names_the_provider_limit(message)
+        _assert_names_the_staged_cap(message)
 
 
-def _assert_names_the_provider_limit(message: str) -> None:
+def _assert_names_the_staged_cap(message: str) -> None:
     assert "None" not in message
     assert "max_tokens=" not in message
-    assert "output limit of" not in message
-    assert "does not impose an output token limit" in message
-    assert "not from this application" in message
+    assert "output limit of 16384 tokens per call" in message
+    assert "does not impose an output token limit" not in message
+    assert "not from an undocumented application setting" not in message
     # متغیرهای قدیمی دیگر راهِ تنظیمِ این قدم نیستند و پیشنهاد نمی‌شوند.
     assert TASK not in message
     assert SHARED not in message
@@ -430,10 +463,10 @@ class TestTheRequestPayload:
         assert stages == ["single", "plan"] + ["details"] * 3
         assert bodies[0]["max_tokens"] == 8192
         for body, raw in zip(bodies[1:], raw_bodies[1:], strict=True):
-            assert "max_tokens" not in body
+            assert body["max_tokens"] == STAGED_MAX_OUTPUT_TOKENS
             assert "max_completion_tokens" not in body
-            # نه null، نه هیچ عددی — کلید اصلاً در بایت‌های درخواست نیست.
-            assert b"max_tokens" not in raw
+            # No null: the key carries the staged cap explicitly.
+            assert b"max_tokens" in raw
             assert body["model"] == "test-model"
             assert body["temperature"] == 0.1
 
@@ -445,7 +478,7 @@ class TestTheRequestPayload:
 
         assert len(bodies) == 5
         assert bodies[0]["max_tokens"] == 8192
-        assert all(b"max_tokens" not in raw for raw in raw_bodies[1:])
+        assert all(b"max_tokens" in raw for raw in raw_bodies[1:])
 
 
 # ── سقفِ صریحِ برنامه‌نویسی (فقط اگر فراخوان عددی به سازنده بدهد) ────────────────
@@ -474,7 +507,7 @@ class TestExplicitConstructorLimit:
                 TaskAnalysisGenerator(max_tokens=5000).generate("Add vouchers", "user-1")
 
         message = str(exc_info.value)
-        assert "output limit of 5000 tokens per call (source: max_tokens argument)" in message
+        assert "output limit of 5000 tokens per call" in message
         assert TASK not in message
 
     def test_a_low_explicit_limit_logs_a_warning(self):

@@ -46,6 +46,7 @@ from src.agents.test_case_generator.api_mapping import (
 from src.agents.test_case_generator.task_analysis import (
     DEFAULT_TEST_CASE_BATCH_SIZE,
     DIRECT_MAX_OUTPUT_TOKENS,
+    STAGED_MAX_OUTPUT_TOKENS,
     TaskAnalysisError,
     TaskAnalysisGenerator,
 )
@@ -873,12 +874,10 @@ class TestLargeMappingRequestsAreBatched:
         assert mock_cls.return_value.chat.call_count == 3
 
     def test_without_batching_the_same_request_reports_truncation(self):
-        """شاهدِ ریشه: یک فراخوانیِ واحد با همان ورودی به سقف می‌خورد."""
+        """حتی بدون pre-batching، truncation پایدار بعد از cap escalation/split گزارش می‌شود."""
         cases = _many_cases(25)
 
-        def respond(**kwargs):
-            case_ids = _case_ids_in_prompt(kwargs["user_message"])
-            assert len(case_ids) > DEFAULT_MAPPING_BATCH_SIZE
+        def respond(**_kwargs):
             return LLMResponse(
                 '{"mappings": [',
                 finish_reason=FINISH_REASON_LENGTH,
@@ -894,7 +893,10 @@ class TestLargeMappingRequestsAreBatched:
                     cases, _catalog(), "user-1"
                 )
 
-        assert mock_cls.return_value.chat.call_count == 1
+        # Cap escalation + adaptive splitting attempted; no malformed-JSON correction.
+        assert mock_cls.return_value.chat.call_count >= 2
+        for call in mock_cls.return_value.chat.call_args_list:
+            assert "CORRECTION REQUIRED" not in call.kwargs.get("user_message", "")
 
 
 # ── قدم اول: تولیدِ مرحله‌ای وقتی یک پاسخ کافی نیست ─────────────────────────
@@ -986,9 +988,12 @@ class TestLargeStep1RequestsAreStaged:
             if "TEST CASE DETAILS" in call["system_prompt"]
         ]
         assert batch_sizes == [8, 8, 4]
-        # Direct با سقفِ ۸۱۹۲؛ برنامه و همه‌ی دسته‌ها بدونِ سقف (None صریح).
+        # Direct with 8192; the plan and every batch carry the staged cap.
         assert calls[0]["max_tokens"] == DIRECT_MAX_OUTPUT_TOKENS
-        assert all("max_tokens" in call and call["max_tokens"] is None for call in calls[1:])
+        assert all(
+            "max_tokens" in call and call["max_tokens"] == STAGED_MAX_OUTPUT_TOKENS
+            for call in calls[1:]
+        )
 
     def test_a_truncated_expansion_batch_fails_explicitly_with_its_range(self):
         calls = []

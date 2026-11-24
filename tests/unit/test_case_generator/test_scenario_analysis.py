@@ -17,6 +17,7 @@ from src.agents.test_case_generator.scenario_analysis import (
     split_prompt,
     validate_scenario_payload,
 )
+from src.llm_client import FINISH_REASON_LENGTH, LLMResponse
 
 PROMPT_PATH = (
     Path(__file__).parents[3]
@@ -761,6 +762,14 @@ class TestPrompt:
         assert "podium-admin.sandpod.ir" not in system_prompt
         assert "getVoucherDetails" not in system_prompt
 
+    def test_the_prompt_asks_for_a_direct_and_concise_json(self):
+        """پاسخِ شلوغِ قدم سوم پیشتر تمامِ بودجهٔ خروجی را صرفِ استدلال میکرد."""
+        system_prompt, _ = split_prompt(PROMPT_PATH.read_text(encoding="utf-8"))
+
+        assert "No thinking out loud" in system_prompt
+        assert "Be concise" in system_prompt
+        assert "incomplete JSON object is rejected" in system_prompt
+
 
 # ── عاملِ تحلیل ──────────────────────────────────────────────────────────────
 
@@ -813,6 +822,71 @@ class TestScenarioAnalysisAgent:
     def test_non_json_output_raises(self):
         with pytest.raises(ScenarioAnalysisError, match="did not return JSON"):
             self._run("not json at all")
+
+    @staticmethod
+    def _truncated(max_tokens: int = 8192) -> LLMResponse:
+        return LLMResponse(
+            '{"scenarios": [{"id": "SC-001",',
+            finish_reason=FINISH_REASON_LENGTH,
+            completion_tokens=max_tokens,
+            max_tokens=max_tokens,
+            reasoning_tokens=6461,
+        )
+
+    def test_a_truncated_answer_is_retried_once_with_a_compact_request(self):
+        with patch(
+            "src.agents.test_case_generator.scenario_analysis.LLMClient"
+        ) as mock_cls:
+            llm = MagicMock()
+            llm.chat.side_effect = [self._truncated(), json.dumps(_valid_payload())]
+            mock_cls.return_value = llm
+
+            result = ScenarioAnalysisAgent(max_tokens=8192).analyze(
+                _step1_result(), _step2_result(), "user-1"
+            )
+
+        assert llm.chat.call_count == 2
+        first, retry = llm.chat.call_args_list
+        assert "OUTPUT BUDGET" not in first.kwargs["user_message"]
+        assert "OUTPUT BUDGET" in retry.kwargs["user_message"]
+        assert "at most eight words" in retry.kwargs["user_message"]
+        assert retry.kwargs["system_prompt"] == first.kwargs["system_prompt"]
+        assert retry.kwargs["max_tokens"] == first.kwargs["max_tokens"]
+        assert result[0][0]["id"] == "SC-001"
+
+    def test_two_truncated_answers_fail_closed_with_an_explicit_error(self):
+        with patch(
+            "src.agents.test_case_generator.scenario_analysis.LLMClient"
+        ) as mock_cls:
+            llm = MagicMock()
+            llm.chat.side_effect = [self._truncated(), self._truncated()]
+            mock_cls.return_value = llm
+
+            with pytest.raises(ScenarioAnalysisError) as exc_info:
+                ScenarioAnalysisAgent(max_tokens=8192).analyze(
+                    _step1_result(), _step2_result(), "user-1"
+                )
+
+        assert llm.chat.call_count == 2
+        message = str(exc_info.value)
+        assert "compact Scenario Analysis retry" in message
+        assert "output token limit" in message
+        assert "invalid JSON" not in message
+
+    def test_invalid_json_without_truncation_is_not_retried(self):
+        with patch(
+            "src.agents.test_case_generator.scenario_analysis.LLMClient"
+        ) as mock_cls:
+            llm = MagicMock()
+            llm.chat.return_value = "not json at all"
+            mock_cls.return_value = llm
+
+            with pytest.raises(ScenarioAnalysisError, match="did not return JSON"):
+                ScenarioAnalysisAgent().analyze(
+                    _step1_result(), _step2_result(), "user-1"
+                )
+
+        assert llm.chat.call_count == 1
 
     def test_invalid_step1_result_raises(self):
         with pytest.raises(ScenarioAnalysisError, match="does not contain any test case"):
@@ -895,3 +969,118 @@ class TestStep3ScenarioAnalysisGenerator:
                 )
 
         mock_cls.assert_not_called()
+
+
+# ── batching / resilience ────────────────────────────────────────────────────
+
+class TestScenarioBatching:
+    @staticmethod
+    def _many_step1(n: int) -> dict:
+        return {
+            "task_summary": "Many cases.",
+            "identified_requirements": ["R1"],
+            "test_cases": [
+                {
+                    "id": f"TC-{i:03d}",
+                    "title": f"Case {i}",
+                    "type": "positive",
+                    "priority": "high",
+                    "preconditions": [],
+                    "steps": [f"Do {i}"],
+                    "expected_result": f"Done {i}",
+                    "related_service": {"method": "POST", "path": "/admin/voucher"},
+                    "auth_intent": "inherit",
+                }
+                for i in range(1, n + 1)
+            ],
+            "clarifications": [],
+        }
+
+    @staticmethod
+    def _many_step2(n: int) -> dict:
+        mappings = []
+        for i in range(1, n + 1):
+            mappings.append(
+                {
+                    "test_case_id": f"TC-{i:03d}",
+                    "service": "Admin",
+                    "method": "POST",
+                    "path": "/admin/voucher",
+                    "operation_id": "createVoucher",
+                    "confidence": "high",
+                    "reason": "ok",
+                    "operation": {
+                        "method": "POST",
+                        "path": "/admin/voucher",
+                        "operation_id": "createVoucher",
+                        "summary": "Create voucher",
+                        "parameters": [],
+                        "requestBody": None,
+                        "responses": {"200": {"fields": ["id"]}},
+                    },
+                }
+            )
+        return {"mappings": mappings, "clarifications": []}
+
+    @staticmethod
+    def _batch_payload(ids: list[str]) -> dict:
+        return {
+            "scenarios": [
+                {
+                    "id": "SC-001",
+                    "title": "Batch",
+                    "test_case_ids": ids,
+                    "reason": "batch",
+                }
+            ],
+            "execution_order": [
+                {"test_case_id": cid, "order": i, "depends_on": []}
+                for i, cid in enumerate(ids, start=1)
+            ],
+            "data_dependencies": [],
+            "clarifications": [],
+        }
+
+    def test_large_input_is_batched_and_merged(self, monkeypatch):
+        from src.agents.test_case_generator import scenario_analysis as sa
+
+        monkeypatch.setattr(sa, "SCENARIO_BATCH_SIZE", 2)
+        step1 = self._many_step1(5)
+        step2 = self._many_step2(5)
+        calls = []
+
+        def respond(**kwargs):
+            calls.append(kwargs)
+            user = kwargs["user_message"]
+            # pick ids present in batch section
+            batch_ids = []
+            for i in range(1, 6):
+                cid = f"TC-{i:03d}"
+                if f"- {cid} [THIS BATCH]" in user:
+                    batch_ids.append(cid)
+            if not batch_ids:
+                batch_ids = [f"TC-{i:03d}" for i in range(1, 6)]
+            return json.dumps(self._batch_payload(batch_ids))
+
+        with patch("src.agents.test_case_generator.scenario_analysis.LLMClient") as mock_cls:
+            llm = MagicMock()
+            llm.chat.side_effect = respond
+            mock_cls.return_value = llm
+            result = sa.ScenarioAnalysisAgent().analyze(step1, step2, "u1")
+
+        scenarios, steps, deps, clarifications = result
+        assert llm.chat.call_count >= 3  # 5 cases / batch 2 = 3 batches
+        assert [s["test_case_id"] for s in steps] == [f"TC-{i:03d}" for i in range(1, 6)]
+        assert deps == []
+        assert clarifications == []
+        assert all(c.kwargs.get("enable_thinking") is False for c in llm.chat.call_args_list)
+
+    def test_single_batch_default_path_still_works(self):
+        with patch("src.agents.test_case_generator.scenario_analysis.LLMClient") as mock_cls:
+            llm = MagicMock()
+            llm.chat.return_value = json.dumps(_valid_payload())
+            mock_cls.return_value = llm
+            result = ScenarioAnalysisAgent().analyze(_step1_result(), _step2_result(), "u1")
+
+        assert len(result[0]) == 1
+        assert llm.chat.call_args.kwargs.get("enable_thinking") is False

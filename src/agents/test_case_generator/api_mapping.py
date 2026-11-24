@@ -77,6 +77,13 @@ _VALID_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "T
 # (مثلاً وقتی max_tokens را پایین‌تر می‌آورید).
 DEFAULT_MAPPING_BATCH_SIZE = 10
 
+# reasoning خاموش: بودجه‌ی خروجی برای JSON نگاشت محفوظ می‌ماند. الگوی Step 1/3.
+API_MAPPING_ENABLE_THINKING = False
+
+# سقف مرحله‌ای: اگر پاسخ با بودجه‌ی پیش‌فرض بریده شد، یک بار با سقف بزرگ‌تر
+# تلاش می‌شود؛ اگر باز هم بریده شد و batch قابل تقسیم است، split می‌شود.
+API_MAPPING_STAGED_MAX_OUTPUT_TOKENS = 16_384
+
 # تعدادِ تلاش‌های اضافی وقتی پاسخ، JSONِ معتبر نیست (نه وقتی بریده شده است).
 #
 # چرا لازم است: در یک اجرای واقعی مدل در وسطِ یک مقدارِ رشته‌ای، نقل‌قول را
@@ -293,11 +300,33 @@ def _string_list(value: object, where: str, errors: list[str]) -> list[str]:
         return []
     items: list[str] = []
     for index, item in enumerate(value):
-        if not isinstance(item, str):
+        if isinstance(item, str):
+            text = item.strip()
+        elif isinstance(item, dict):
+            text = ""
+            for key in (
+                "clarification",
+                "question",
+                "text",
+                "message",
+                "reason",
+                "issue",
+                "description",
+                "detail",
+            ):
+                candidate = item.get(key)
+                if isinstance(candidate, str) and candidate.strip():
+                    text = candidate.strip()
+                    break
+            if not text:
+                text = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+        elif isinstance(item, (int, float, bool)):
+            text = str(item)
+        else:
             errors.append(f"{where}[{index}]: must be a string.")
             continue
-        if item.strip():
-            items.append(item.strip())
+        if text:
+            items.append(text)
     return items
 
 
@@ -647,8 +676,10 @@ class ApiMappingAgent:
         self._log = (debug_config or DebugConfig.off()).get_logger(self.name)
         self._prompt_path = Path(prompt_path) if prompt_path else _PROMPT_PATH
         self._temperature = temperature
+        self._explicit_max_tokens = max_tokens
         # None یعنی «مقدارِ مشترکِ پروژه»؛ عددِ صریح همیشه برنده است.
         self._max_tokens = LLM_MAX_OUTPUT_TOKENS if max_tokens is None else max_tokens
+        self._enable_thinking = API_MAPPING_ENABLE_THINKING
         # هر فراخوانی حداکثر این تعداد تست‌کیس می‌گیرد؛ پاسخِ هر دسته مستقل از
         # تعدادِ کلِ تست‌کیس‌ها زیرِ سقفِ توکن می‌ماند.
         self._batch_size = DEFAULT_MAPPING_BATCH_SIZE if batch_size is None else batch_size
@@ -754,25 +785,52 @@ class ApiMappingAgent:
         postman_evidence: str = "",
     ) -> tuple[list[ApiMapping], list[str]]:
         """یک دسته را نگاشت می‌کند، با همان قاعده‌ی تلاشِ دومِ محدود."""
-        mappings, clarifications = self._map_once(
-            test_cases, selection.services, services, user_id, postman_evidence
-        )
+        try:
+            mappings, clarifications = self._map_once(
+                test_cases, selection.services, services, user_id, postman_evidence
+            )
 
-        unresolved = [m["test_case_id"] for m in mappings if m["api"] is None]
-        if not selection.filtered or not unresolved:
-            return mappings, clarifications
+            unresolved = [m["test_case_id"] for m in mappings if m["api"] is None]
+            if not selection.filtered or not unresolved:
+                return mappings, clarifications
 
-        self._log.info(
-            "بررسیِ دوباره‌ی تست‌کیس‌های حل‌نشده در برابرِ کاتالوگِ کامل",
-            test_cases=unresolved,
+            self._log.info(
+                "بررسیِ دوباره‌ی تست‌کیس‌های حل‌نشده در برابرِ کاتالوگِ کامل",
+                test_cases=unresolved,
+            )
+            retry_mappings, retry_clarifications = self._map_once(
+                _cases_with_ids(test_cases, unresolved), services, services, user_id, postman_evidence
+            )
+            return (
+                _merge_mappings(mappings, retry_mappings, test_cases),
+                list(clarifications) + list(retry_clarifications),
+            )
+        except ApiMappingError as exc:
+            msg = str(exc).lower()
+            is_token_limit = (
+                "output token limit" in msg
+                or "reached an output limit" in msg
+            )
+            if not is_token_limit or len(test_cases) <= 1:
+                raise
+
+        mid = max(1, len(test_cases) // 2)
+        left, right = test_cases[:mid], test_cases[mid:]
+        self._log.warning(
+            "نگاشت batch به‌خاطر truncation شکست خورد — تقسیم تطبیقی",
+            test_cases=len(test_cases),
+            left=len(left),
+            right=len(right),
         )
-        retry_mappings, retry_clarifications = self._map_once(
-            _cases_with_ids(test_cases, unresolved), services, services, user_id, postman_evidence
+        left_mappings, left_clarifications = self._map_batch(
+            left, selection, services, user_id, postman_evidence
         )
-        return (
-            _merge_mappings(mappings, retry_mappings, test_cases),
-            list(clarifications) + list(retry_clarifications),
+        right_mappings, right_clarifications = self._map_batch(
+            right, selection, services, user_id, postman_evidence
         )
+        merged = {m["test_case_id"]: m for m in [*left_mappings, *right_mappings]}
+        ordered = [merged[_case_id(case)] for case in test_cases if _case_id(case) in merged]
+        return ordered, [*left_clarifications, *right_clarifications]
 
     def _map_once(
         self,
@@ -807,59 +865,92 @@ class ApiMappingAgent:
             user_chars=len(user_message),
         )
 
+        caps = [self._max_tokens]
+        if (
+            self._explicit_max_tokens is None
+            and API_MAPPING_STAGED_MAX_OUTPUT_TOKENS > self._max_tokens
+            and API_MAPPING_STAGED_MAX_OUTPUT_TOKENS not in caps
+        ):
+            caps.append(API_MAPPING_STAGED_MAX_OUTPUT_TOKENS)
+
         llm = LLMClient(user_id=user_id, agent_name=self.name)
-        attempts = 1 + MALFORMED_JSON_RETRIES
+        malformed_attempts = 1 + MALFORMED_JSON_RETRIES
+        last_truncation: str | None = None
 
-        for attempt in range(1, attempts + 1):
-            message = user_message
-            if attempt > 1:
-                message = f"{user_message}\n\n{_MALFORMED_JSON_RETRY_SUFFIX}"
+        for cap in caps:
+            for attempt in range(1, malformed_attempts + 1):
+                message = user_message
+                if attempt > 1:
+                    message = f"{user_message}\n\n{_MALFORMED_JSON_RETRY_SUFFIX}"
 
-            raw = llm.chat(
-                user_message=message,
-                system_prompt=system_prompt,
-                temperature=self._temperature,
-                max_tokens=self._max_tokens,
-            )
-            self._log.trace(
-                "پاسخ LLM دریافت شد",
-                attempt=attempt,
-                response_chars=len(raw or ""),
-            )
+                raw = llm.chat(
+                    user_message=message,
+                    system_prompt=system_prompt,
+                    temperature=self._temperature,
+                    max_tokens=cap,
+                    enable_thinking=self._enable_thinking,
+                )
+                self._log.trace(
+                    "پاسخ LLM دریافت شد",
+                    attempt=attempt,
+                    max_tokens=cap,
+                    response_chars=len(raw or ""),
+                )
 
-            # پاسخِ بریده را نه ترمیم می‌کنیم و نه حدس می‌زنیم: خطا با ذکرِ
-            # صریحِ سقفِ توکن برگردانده می‌شود و دوباره تلاش نمی‌شود.
-            truncated = truncation_message(raw)
-            if truncated:
-                self._log.error("پاسخِ LLM بریده شد", finish_reason="length")
-                raise ApiMappingError(truncated)
-
-            try:
-                data = extract_json_object(raw)
-            except JsonExtractionError as exc:
-                if attempt < attempts:
+                truncated = truncation_message(raw)
+                if truncated:
+                    last_truncation = truncated
                     self._log.warning(
-                        "پاسخِ نگاشت JSON معتبر نبود — تلاشِ دوباره",
-                        attempt=attempt,
-                        max_attempts=attempts,
-                        finish_reason=(
-                            getattr(raw, "finish_reason", "") or "not reported"
-                        ),
+                        "پاسخِ LLM بریده شد — تلاش با سقف بالاتر یا split در صورت امکان",
+                        finish_reason="length",
+                        max_tokens=cap,
+                        next_cap=caps[caps.index(cap) + 1] if cap != caps[-1] else None,
                         response_chars=len(raw or ""),
-                        test_cases=len(test_cases),
+                        reasoning_tokens=getattr(raw, "reasoning_tokens", None),
                     )
-                    continue
-                raise ApiMappingError(
-                    _malformed_json_message(exc, raw, attempts)
-                ) from exc
+                    break
 
-            return validate_mapping_payload(
-                data, test_cases=test_cases, services=full_catalog
+                last_truncation = None
+                try:
+                    data = extract_json_object(raw)
+                except JsonExtractionError as exc:
+                    if attempt < malformed_attempts:
+                        self._log.warning(
+                            "پاسخِ نگاشت JSON معتبر نبود — تلاشِ دوباره",
+                            attempt=attempt,
+                            max_attempts=malformed_attempts,
+                            finish_reason=(
+                                getattr(raw, "finish_reason", "") or "not reported"
+                            ),
+                            response_chars=len(raw or ""),
+                            test_cases=len(test_cases),
+                        )
+                        continue
+                    raise ApiMappingError(
+                        _malformed_json_message(exc, raw, malformed_attempts)
+                    ) from exc
+
+                return validate_mapping_payload(
+                    data, test_cases=test_cases, services=full_catalog
+                )
+
+            if not last_truncation:
+                break
+
+        if last_truncation:
+            self._log.error(
+                "پاسخِ LLM بریده شد", finish_reason="length", caps_tried=caps
             )
+            cap_note = (
+                f" Output caps tried: {', '.join(str(c) for c in caps)}."
+                if len(caps) > 1
+                else ""
+            )
+            raise ApiMappingError(f"{last_truncation}{cap_note}")
 
         # هر مسیرِ بالا یا برمی‌گرداند یا خطا می‌دهد؛ این فقط یک تورِ ایمنی است.
         raise ApiMappingError(
-            "Internal error: the malformed-JSON retry loop ended without a result."
+            "Internal error: the mapping loop ended without a result."
         )
 
 
@@ -1011,6 +1102,8 @@ class Step2ApiMappingGenerator:
 
 
 __all__ = [
+    "API_MAPPING_ENABLE_THINKING",
+    "API_MAPPING_STAGED_MAX_OUTPUT_TOKENS",
     "DEFAULT_MAPPING_BATCH_SIZE",
     "MALFORMED_JSON_RETRIES",
     "ApiMapping",

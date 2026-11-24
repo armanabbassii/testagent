@@ -18,10 +18,16 @@ from src.agents.test_case_generator.auth_intent import (
     AUTH_INTENT_UNAUTHENTICATED,
 )
 from src.agents.test_case_generator.task_analysis import (
+    CONDENSE_MAX_OUTPUT_TOKENS,
     DIRECT_MAX_OUTPUT_TOKENS,
     REQUIRES_MAPPING,
+    STAGED_MAX_OUTPUT_TOKENS,
+    STAGE_SINGLE_CALL,
     TaskAnalysisError,
     TaskAnalysisGenerator,
+    _annotate_gateway_timeout,
+    _is_gateway_timeout,
+    _smaller_max_tokens,
     build_details_prompt,
     build_plan_prompt,
     build_prompt,
@@ -34,10 +40,15 @@ from src.agents.test_case_generator.task_analysis import (
     validate_details,
     validate_plan,
 )
+from src.agents.test_case_generator.task_analysis_diagnostics import (
+    DIAG_STAGE_CONDENSE,
+    DIAG_STAGE_DIRECT,
+)
 from src.config import LLM_MAX_OUTPUT_TOKENS
 from src.debug import DebugConfig
 from src.debug.levels import DebugLevel
 from src.llm_client import FINISH_REASON_LENGTH, LLMClient, LLMResponse
+from src.task_sources.sources import SOURCE_COMMENT, TaskSource
 from src.token_usage import TokenUsage, collect_usage
 
 PROMPT_PATH = (
@@ -700,9 +711,13 @@ class TestTaskAnalysisGenerator:
     def test_llm_client_is_constructed_with_user_and_agent(self):
         _, mock_cls, _ = self._generate(_payload())
 
-        # قدمِ اول بدونِ retryِ SDK: یک 504 همان یک تلاش است.
+        # قدمِ اول بدونِ retryِ SDK و بدونِ timeoutِ سمت پروژه: تنها ارائهدهنده/
+        # gateway در صورت لزوم timeout میدهد و همان خطا از سمت آنها میآید.
         mock_cls.assert_called_once_with(
-            user_id="user-1", agent_name=TaskAnalysisGenerator.name, max_retries=0
+            user_id="user-1",
+            agent_name=TaskAnalysisGenerator.name,
+            max_retries=0,
+            disable_timeout=True,
         )
 
     def test_system_prompt_is_sent_separately_from_input(self):
@@ -792,6 +807,88 @@ class TestTaskAnalysisGenerator:
         assert "postman" not in text.lower()
         assert "swagger" not in text.lower()
 
+    def test_large_task_is_condensed_and_original_sources_are_kept(self):
+        marker = "The admin report must run in VDI."
+        filler = "Implement pagination when listing vouchers in the admin panel.\n"
+        task = (
+            "# Task BIG: voucher report\n\n"
+            "## Description (original requirement)\n"
+            + filler * 3_000
+            + "\n## Comments (1, oldest first)\n\n"
+            "### Comment 9 — tester, today\n\n"
+            + marker
+            + "\n"
+        )
+        assert len(task) > 40_000
+        sources = (TaskSource(SOURCE_COMMENT, "10009", "Comment 9", marker),)
+        payload = _payload(
+            environment_decisions=[
+                {
+                    "scope": "service",
+                    "service": {
+                        "method": "POST",
+                        "path": "/admin/report",
+                        "name": "report",
+                    },
+                    "environment": "vdi",
+                    "evidence": marker,
+                    "source_type": "comment",
+                    "source_reference": "Comment 9",
+                }
+            ]
+        )
+
+        def respond(**kwargs):
+            system_prompt = kwargs["system_prompt"]
+            user_message = kwargs["user_message"]
+            if "condense one part" in system_prompt.lower():
+                label = re.search(r"^Part label: (.+)$", user_message, re.MULTILINE).group(1)
+                text = marker if marker in user_message else "Keep pagination behavior."
+                return json.dumps(
+                    {
+                        "facts": [
+                            {
+                                "source": label,
+                                "kind": "environment" if text == marker else "requirement",
+                                "text": text,
+                            }
+                        ]
+                    }
+                )
+            return json.dumps(payload)
+
+        with patch("src.agents.test_case_generator.task_analysis.LLMClient") as mock_cls:
+            llm = MagicMock()
+            llm.chat.side_effect = respond
+            mock_cls.return_value = llm
+            result = TaskAnalysisGenerator().generate(
+                task_description=task,
+                user_id="user-1",
+                sources=sources,
+            )
+
+        calls = llm.chat.call_args_list
+        condense_calls = [
+            call
+            for call in calls
+            if "condense one part" in call.kwargs["system_prompt"].lower()
+        ]
+        direct_calls = [call for call in calls if call not in condense_calls]
+        assert len(condense_calls) >= 2
+        assert all(
+            call.kwargs["max_tokens"] == CONDENSE_MAX_OUTPUT_TOKENS
+            for call in condense_calls
+        )
+        assert len(direct_calls) == 1
+        analysis_message = direct_calls[0].kwargs["user_message"]
+        assert marker in analysis_message
+        assert len(analysis_message) < 40_000
+        assert filler * 3_000 not in analysis_message
+        # شاهد محیطی در برابر منبعِ اصلی (Comment 9) سنجیده شد، نه متنِ فشرده.
+        assert result["environment_decisions"][0]["source"]["label"] == "Comment 9"
+        assert result["environment_decisions"][0]["evidence"]["original"] == marker
+        assert result["rejected_environment_decisions"] == []
+
 
 class TestStagedGeneration:
     """مسیرِ جایگزین وقتی پاسخِ یک‌مرحله‌ای به سقفِ توکن می‌خورد."""
@@ -837,7 +934,7 @@ class TestStagedGeneration:
         # فقط Direct سقفِ ۸۱۹۲ دارد؛ برنامه و همه‌ی دسته‌ها صریحاً None می‌دهند.
         assert calls[0]["max_tokens"] == DIRECT_MAX_OUTPUT_TOKENS
         assert all(
-            "max_tokens" in call and call["max_tokens"] is None and call["temperature"] == 0.1
+            "max_tokens" in call and call["max_tokens"] == STAGED_MAX_OUTPUT_TOKENS and call["temperature"] == 0.1
             for call in calls[1:]
         )
 
@@ -1182,6 +1279,8 @@ class TestStep1UsageSurvivesFailure:
         provider.side_effect = [
             _provider_response(json.dumps(_payload(test_cases=[])), 100, 10),
             _provider_response(json.dumps(_plan_payload(0)), 200, 20),
+            # Corrective retry after empty plan part (fail-closed, usage still kept)
+            _provider_response(json.dumps(_plan_payload(0)), 50, 5),
         ]
         records: list[TokenUsage] = []
 
@@ -1189,11 +1288,11 @@ class TestStep1UsageSurvivesFailure:
             with collect_usage(records.append):
                 TaskAnalysisGenerator().generate("Add something", "user-1")
 
-        assert [record.calls for record in records] == [1, 1]
+        assert [record.calls for record in records] == [1, 1, 1]
         aggregate = TokenUsage()
         for record in records:
             aggregate = aggregate.combine(record)
-        assert aggregate == TokenUsage(2, 300, 30, 330)
+        assert aggregate == TokenUsage(3, 350, 35, 385)
 
 
 
@@ -1231,6 +1330,150 @@ def patched_openai():
             json.dumps(_payload())
         )
         yield mock_openai
+
+
+class TestGatewayTimeoutHandling:
+    """HTTP 504 gateway timeouts get one smaller retry, a stage label, and a fallback."""
+
+    @staticmethod
+    def _gateway_504() -> RuntimeError:
+        exc = RuntimeError(
+            "LLM endpoint returned HTTP 504 with content-type 'text/html' "
+            "for POST https://aifa-chatbot.dev.dotin.ir/v1/chat/completions"
+        )
+        exc.status_code = 504
+        return exc
+
+    def test_gateway_timeout_detection(self):
+        assert _is_gateway_timeout(self._gateway_504())
+        assert _is_gateway_timeout(RuntimeError("upstream Gateway Timeout"))
+        assert not _is_gateway_timeout(RuntimeError("bad JSON"))
+        assert not _is_gateway_timeout(ValueError("HTTP 500"))
+
+    def test_smaller_max_tokens(self):
+        assert _smaller_max_tokens(None) == 4096
+        assert _smaller_max_tokens(8192) == 4096
+        assert _smaller_max_tokens(1024) == 512
+        assert _smaller_max_tokens(300) == 256
+
+    def test_annotation_names_the_stage_and_is_idempotent(self):
+        exc = self._gateway_504()
+        _annotate_gateway_timeout(exc, "condense 8/16")
+        assert str(exc).startswith(
+            "Step 1 LLM call [condense 8/16] hit an upstream gateway timeout. "
+        )
+        once = str(exc)
+        _annotate_gateway_timeout(exc, "direct")
+        assert str(exc) == once
+
+        other = RuntimeError("plain error")
+        _annotate_gateway_timeout(other, "direct")
+        assert str(other) == "plain error"
+
+    def test_chat_retries_once_with_halved_max_tokens(self):
+        gen = TaskAnalysisGenerator()
+        llm = MagicMock()
+        llm.chat.side_effect = [self._gateway_504(), json.dumps(_payload())]
+
+        raw = gen._chat(llm, "system", "user", stage=DIAG_STAGE_DIRECT, max_tokens=8192)
+
+        assert json.loads(raw)["task_summary"] == "Add percentage voucher creation."
+        assert [c.kwargs["max_tokens"] for c in llm.chat.call_args_list] == [8192, 4096]
+
+    def test_chat_annotates_final_gateway_error_with_stage(self):
+        gen = TaskAnalysisGenerator()
+        llm = MagicMock()
+        llm.chat.side_effect = [self._gateway_504(), self._gateway_504()]
+
+        with pytest.raises(RuntimeError) as excinfo:
+            gen._chat(
+                llm,
+                "system",
+                "user",
+                stage=DIAG_STAGE_CONDENSE,
+                max_tokens=1024,
+                batch=8,
+                batches=16,
+            )
+
+        assert "Step 1 LLM call [condense 8/16]" in str(excinfo.value)
+        assert [c.kwargs["max_tokens"] for c in llm.chat.call_args_list] == [1024, 512]
+
+    def test_non_gateway_error_is_neither_retried_nor_annotated(self):
+        gen = TaskAnalysisGenerator()
+        llm = MagicMock()
+        llm.chat.side_effect = RuntimeError("boom")
+
+        with pytest.raises(RuntimeError) as excinfo:
+            gen._chat(llm, "system", "user", stage=DIAG_STAGE_DIRECT, max_tokens=8192)
+
+        assert str(excinfo.value) == "boom"
+        assert llm.chat.call_count == 1
+
+    def test_direct_gateway_timeout_falls_back_to_staged_generation(self):
+        expected = _payload()
+        with patch(
+            "src.agents.test_case_generator.task_analysis.LLMClient"
+        ) as mock_cls:
+            llm = MagicMock()
+            llm.chat.side_effect = [self._gateway_504(), self._gateway_504()]
+            mock_cls.return_value = llm
+            gen = TaskAnalysisGenerator()
+            with patch.object(
+                gen, "_generate_staged", return_value=(expected, None)
+            ) as staged:
+                result = gen.generate(
+                    "Add percentage voucher creation.", user_id="user-1"
+                )
+
+        assert result["test_cases"] == expected["test_cases"]
+        staged.assert_called_once()
+        reason = staged.call_args.args[3]
+        assert "HTTP 504" in reason
+        assert "Staged generation" in reason
+        assert staged.call_args.kwargs["single_call"].stage == STAGE_SINGLE_CALL
+
+
+class TestReasoningControl:
+    """Step 1 must not let hidden reasoning consume the whole output budget."""
+
+    def test_direct_call_disables_thinking(self):
+        gen = TaskAnalysisGenerator()
+        llm = MagicMock()
+        llm.chat.return_value = json.dumps(_payload())
+
+        gen._chat(llm, "system", "user", stage=DIAG_STAGE_DIRECT, max_tokens=8192)
+
+        assert llm.chat.call_args.kwargs["enable_thinking"] is False
+
+    def test_gateway_timeout_retry_also_disables_thinking(self):
+        gen = TaskAnalysisGenerator()
+        llm = MagicMock()
+        llm.chat.side_effect = [
+            TestGatewayTimeoutHandling._gateway_504(),
+            json.dumps(_payload()),
+        ]
+
+        gen._chat(llm, "system", "user", stage=DIAG_STAGE_CONDENSE, max_tokens=None)
+
+        assert [c.kwargs["enable_thinking"] for c in llm.chat.call_args_list] == [False, False]
+
+    def test_reasoning_only_response_is_still_reported_as_truncation(self):
+        # Gateway behaviour that caused the failure: the entire budget became
+        # reasoning tokens and no visible JSON was emitted at all.
+        raw = LLMResponse(
+            "",
+            finish_reason=FINISH_REASON_LENGTH,
+            completion_tokens=4096,
+            reasoning_tokens=4096,
+            max_tokens=4096,
+        )
+
+        message = raw.truncation_message()
+
+        assert raw.truncated
+        assert "completion_tokens=4096" in message
+        assert len(raw) == 0
 
 
 class TestLLMClientChatReturnContract:
@@ -1301,9 +1544,10 @@ def _reply(data: dict, response_id: str) -> LLMResponse:
     return LLMResponse(json.dumps(data), finish_reason="stop", response_id=response_id)
 
 
-def _run_failing(first, second, memory_handler=None):
-    """پاسخِ اول (یک‌فراخوانی) و دوم (برنامه) را برمی‌گرداند و خطا را می‌گیرد."""
-    responses = iter([first, second])
+def _run_failing(first, second, third=None, memory_handler=None, expected_calls=3):
+    """پاسخِ اول (یک‌فراخوانی)، دوم (برنامه) و در صورت نیاز سوم (retry اصلاحی برنامه)."""
+    responses_list = [first, second] if expected_calls == 2 else [first, second, second if third is None else third]
+    responses = iter(responses_list)
     debug = (
         DebugConfig(global_level=DebugLevel.TRACE, handlers=[memory_handler])
         if memory_handler is not None
@@ -1315,7 +1559,7 @@ def _run_failing(first, second, memory_handler=None):
             TaskAnalysisGenerator(debug_config=debug).generate(
                 f"Implement voucher endpoints. {_SECRET_IN_TASK}", "user-1"
             )
-    assert mock_cls.return_value.chat.call_count == 2
+    assert mock_cls.return_value.chat.call_count == expected_calls
     return excinfo.value
 
 
@@ -1337,6 +1581,7 @@ class TestNoTestCasesDiagnostics:
         error = _run_failing(
             _reply(_empty_payload(first_state), "resp-single"),
             _reply(_empty_payload(second_state), "resp-plan"),
+            _reply(_empty_payload(second_state), "resp-plan-retry"),
         )
         message = str(error)
 
@@ -1351,23 +1596,31 @@ class TestNoTestCasesDiagnostics:
             f"  - staged generation (test case plan): {second_text} (response id: resp-plan)."
             in message
         )
+        assert (
+            f"  - staged generation (test case plan) retry: {second_text} "
+            "(response id: resp-plan-retry)." in message
+        )
 
     def test_the_model_summary_and_clarifications_are_included(self):
         error = _run_failing(
-            _reply(_empty_payload("empty"), "r1"), _reply(_empty_payload("empty"), "r2")
+            _reply(_empty_payload("empty"), "r1"),
+            _reply(_empty_payload("empty"), "r2"),
+            _reply(_empty_payload("empty"), "r3"),
         )
         message = str(error)
 
         assert (
-            "Model task summary (staged generation (test case plan)): "
+            "Model task summary (staged generation (test case plan) retry): "
             "The task only says to implement voucher endpoints." in message
         )
-        assert "Model clarifications (staged generation (test case plan); 2 of 2):" in message
+        assert "Model clarifications (staged generation (test case plan) retry; 2 of 2):" in message
         assert "  - Which voucher operations are in scope is not stated." in message
 
     def test_the_original_validation_error_is_the_cause(self):
         error = _run_failing(
-            _reply(_empty_payload("empty"), "r1"), _reply(_empty_payload("empty"), "r2")
+            _reply(_empty_payload("empty"), "r1"),
+            _reply(_empty_payload("empty"), "r2"),
+            _reply(_empty_payload("empty"), "r3"),
         )
 
         assert isinstance(error.__cause__, TaskAnalysisError)
@@ -1384,10 +1637,13 @@ class TestNoTestCasesDiagnostics:
             _reply(
                 _empty_payload("empty", clarifications=many, task_summary=long_summary), "r2"
             ),
+            _reply(
+                _empty_payload("empty", clarifications=many, task_summary=long_summary), "r3"
+            ),
         )
         message = str(error)
 
-        assert "(staged generation (test case plan); 3 of 5):" in message
+        assert "(staged generation (test case plan) retry; 3 of 5):" in message
         assert "Clarification number 3." in message
         assert "Clarification number 4." not in message
         summary_line = next(line for line in message.splitlines() if "Model task summary" in line)
@@ -1403,7 +1659,11 @@ class TestNoTestCasesDiagnostics:
             max_tokens=LLM_MAX_OUTPUT_TOKENS,
             response_id="resp-cut",
         )
-        error = _run_failing(truncated, _reply(_empty_payload("missing"), "resp-plan"))
+        error = _run_failing(
+            truncated,
+            _reply(_empty_payload("missing"), "resp-plan"),
+            _reply(_empty_payload("missing"), "resp-plan-retry"),
+        )
         message = str(error)
 
         assert (
@@ -1411,23 +1671,31 @@ class TestNoTestCasesDiagnostics:
             "(response id: resp-cut)." in message
         )
         assert "'test_cases' was missing (response id: resp-plan)." in message
+        assert "'test_cases' was missing (response id: resp-plan-retry)." in message
 
     def test_no_clarifications_is_said_explicitly(self):
         error = _run_failing(
             _reply(_empty_payload("empty", clarifications=[]), "r1"),
             _reply(_empty_payload("empty", clarifications=[]), "r2"),
+            _reply(_empty_payload("empty", clarifications=[]), "r3"),
         )
         assert "The model gave no clarifications." in str(error)
 
     def test_a_plain_string_response_without_id_is_still_explained(self):
-        error = _run_failing(json.dumps(_empty_payload("empty")), json.dumps(_empty_payload("empty")))
+        error = _run_failing(
+            json.dumps(_empty_payload("empty")),
+            json.dumps(_empty_payload("empty")),
+            json.dumps(_empty_payload("empty")),
+        )
         message = str(error)
         assert "'test_cases' was empty." in message
         assert "response id" not in message
 
     def test_neither_the_task_nor_the_raw_response_leaks_into_the_error(self):
         error = _run_failing(
-            _reply(_empty_payload("empty"), "r1"), _reply(_empty_payload("empty"), "r2")
+            _reply(_empty_payload("empty"), "r1"),
+            _reply(_empty_payload("empty"), "r2"),
+            _reply(_empty_payload("empty"), "r3"),
         )
         message = str(error)
 
@@ -1439,16 +1707,21 @@ class TestNoTestCasesDiagnostics:
         _run_failing(
             _reply(_empty_payload("empty"), "resp-single"),
             _reply(_empty_payload("missing"), "resp-plan"),
-            memory_handler,
+            _reply(_empty_payload("missing"), "resp-plan-retry"),
+            memory_handler=memory_handler,
         )
         records = memory_handler.records
-        failure = next(r for r in records if r.message == "هیچ مرحله‌ای تست‌کیس تولید نکرد")
+        failure = next(r for r in records if r.message == "plan part returned empty test_cases after corrective retry")
 
         assert failure.extra == {
-            "stages": ["single-call analysis", "staged generation (test case plan)"],
-            "test_cases": ["empty", "missing"],
-            "response_ids": ["resp-single", "resp-plan"],
-            "clarifications": [2, 2],
+            "stages": [
+                "single-call analysis",
+                "staged generation (test case plan)",
+                "staged generation (test case plan) retry",
+            ],
+            "test_cases": ["empty", "missing", "missing"],
+            "response_ids": ["resp-single", "resp-plan", "resp-plan-retry"],
+            "clarifications": [2, 2, 2],
         }
         logged = " ".join(f"{r.message} {r.extra}" for r in records)
         for sensitive in (
@@ -1462,7 +1735,11 @@ class TestNoTestCasesDiagnostics:
     def test_an_invalid_but_non_empty_plan_gets_no_diagnostics(self):
         broken_plan = _plan_payload(1)
         broken_plan["test_cases"][0]["type"] = "exploratory"
-        error = _run_failing(_reply(_empty_payload("empty"), "r1"), _reply(broken_plan, "r2"))
+        error = _run_failing(
+            _reply(_empty_payload("empty"), "r1"),
+            _reply(broken_plan, "r2"),
+            expected_calls=2,
+        )
         message = str(error)
 
         assert "'type' must be one of" in message

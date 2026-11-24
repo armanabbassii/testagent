@@ -121,7 +121,10 @@ class _TaskAnalysisLLM:
     def __init__(self, **kwargs) -> None:
         pass
 
-    def chat(self, *, user_message, system_prompt, temperature, max_tokens):
+    def chat(
+        self, *, user_message, system_prompt, temperature, max_tokens,
+        enable_thinking=None,
+    ):
         WORLD.analysis_calls += 1
         WORLD.prompts.append(user_message)
         payload = {

@@ -262,7 +262,8 @@ class TestPropagationThroughAllSteps:
 
 
 class TestPartialProcessing:
-    def test_a_conflicting_case_gets_no_request_and_the_others_still_build(self):
+    def test_vdi_wins_over_normal_and_all_requests_build(self):
+        """قاعدهٔ کاربر: اگر VDI صریح گفته شده باشد، base_url_vdi؛ normal پیش‌فرض است."""
         run = _pipeline(
             VDI_SENTENCE,
             NORMAL_SENTENCE,
@@ -271,25 +272,27 @@ class TestPartialProcessing:
         names = [
             item["name"] for folder in run["step4"]["collection"]["item"] for item in folder["item"]
         ]
-        assert not any(name.startswith("TC-001") for name in names)
-        assert len(names) == 2
-        (row,) = run["step4"]["unresolved"]
-        assert row["test_case_id"] == "TC-001"
-        assert row["host_status"] == "CONFLICT"
-        assert row["reason"].startswith("Environment conflict")
-        review = run["step5"]["review"]
-        assert review["issues"] == []
-        assert any(item["test_case_id"] == "TC-001" for item in review["unresolved_clarifications"])
+        assert len(names) == 3
+        assert _url(run["step4"], "TC-001")["host"] == ["{{base_url_vdi}}"]
+        assert run["step4"]["unresolved"] == []
+        assert run["step5"]["review"]["status"] in {STATUS_READY, "ready"}
 
     def test_step5_blocks_a_request_built_for_a_case_whose_host_is_unresolved(self, run):
-        """پشتیبانِ قدمِ ۴: اگر درخواستی برای تست‌کیسِ CONFLICT در کالکشن باشد، قدمِ ۵
-        blocked می‌دهد — و Batch برای blocked هرگز Newman را اجرا نمی‌کند."""
-        conflict = _pipeline(
+        """یک درخواستِ قاچاقی برای تست‌کیسِ unresolved باید blocked شود."""
+        unresolved_run = _pipeline(
             VDI_SENTENCE,
-            NORMAL_SENTENCE,
-            decisions=[_vdi(), _vdi("Comment 2", NORMAL_SENTENCE, "normal")],
+            decisions=[
+                {
+                    "scope": "service",
+                    "service": {"method": "POST", "path": POSSIBILITY, "name": "request possibility"},
+                    "environment": "staging",
+                    "evidence": VDI_SENTENCE,
+                    "source_type": "comment",
+                    "source_reference": "Comment 1",
+                }
+            ],
         )
-        step4 = json.loads(json.dumps(conflict["step4"]))
+        step4 = json.loads(json.dumps(unresolved_run["step4"]))
         smuggled = next(
             item
             for folder in run["step4"]["collection"]["item"]
@@ -297,25 +300,33 @@ class TestPartialProcessing:
             if item["name"].startswith("TC-001")
         )
         step4["collection"]["item"][0]["item"].append(json.loads(json.dumps(smuggled)))
-        # بدونِ ردیفِ قدمِ ۴ هم blocked است (extra_request)
         review = FinalReviewGenerator().generate(
-            conflict["step1"], conflict["step2"], STEP3, step4
+            unresolved_run["step1"], unresolved_run["step2"], STEP3, step4
         )["review"]
         assert review["status"] == STATUS_BLOCKED
 
-        # با ردیفِ قدمِ ۴، خودِ قاعده‌ی میزبان آن را می‌گیرد
         step4["requests"].append(
             next(row for row in run["step4"]["requests"] if row["test_case_id"] == "TC-001")
         )
         review = FinalReviewGenerator().generate(
-            conflict["step1"], conflict["step2"], STEP3, step4
+            unresolved_run["step1"], unresolved_run["step2"], STEP3, step4
         )["review"]
         assert review["status"] == STATUS_BLOCKED
         assert "unresolved_host_request" in [issue["code"] for issue in review["issues"]]
 
-    def test_a_rejected_statement_puts_its_case_on_hold(self):
+    def test_a_verified_rejected_statement_puts_its_case_on_hold(self):
         run = _pipeline(
-            VDI_SENTENCE, decisions=[_vdi(sentence="The possibility service runs on VDI.")]
+            VDI_SENTENCE,
+            decisions=[
+                {
+                    "scope": "service",
+                    "service": {"method": "POST", "path": POSSIBILITY, "name": "request possibility"},
+                    "environment": "staging",
+                    "evidence": VDI_SENTENCE,
+                    "source_type": "comment",
+                    "source_reference": "Comment 1",
+                }
+            ],
         )
         (row,) = run["step4"]["unresolved"]
         assert row["test_case_id"] == "TC-001"
@@ -362,20 +373,32 @@ class TestInformationalWarnings:
             "base_url"
         }
 
-    def test_a_conflict_still_needs_review_and_spares_unrelated_cases(self):
+    def test_vdi_wins_over_normal_and_unrelated_cases_stay_default(self):
+        """قاعدهٔ کاربر: VDI صریح -> base_url_vdi؛ بقیه پیش‌فرض base_url."""
         run = _pipeline(
             VDI_SENTENCE,
             NORMAL_SENTENCE,
             decisions=[_vdi(), _vdi("Comment 2", NORMAL_SENTENCE, "normal")],
         )
-        assert run["step5"]["review"]["status"] == STATUS_NEEDS_REVIEW
-        assert run["step2"]["host_resolution"]["issue_review"]["status"] == "NEEDS_REVIEW"
+        assert run["step5"]["review"]["status"] in {STATUS_READY, "ready"}
+        assert run["step2"]["host_resolution"]["issue_review"]["status"] == "NONE"
+        assert _url(run["step4"], "TC-001")["host"] == ["{{base_url_vdi}}"]
         assert _url(run["step4"], "TC-002")["host"] == ["{{base_url}}"]
         assert _url(run["step4"], "TC-003")["host"] == ["{{base_url}}"]
 
-    def test_a_rejected_decision_still_needs_review_and_spares_unrelated_cases(self):
+    def test_a_verified_rejected_decision_needs_review_and_spares_unrelated_cases(self):
         run = _pipeline(
-            VDI_SENTENCE, decisions=[_vdi(sentence="The possibility service runs on VDI.")]
+            VDI_SENTENCE,
+            decisions=[
+                {
+                    "scope": "service",
+                    "service": {"method": "POST", "path": POSSIBILITY, "name": "request possibility"},
+                    "environment": "staging",
+                    "evidence": VDI_SENTENCE,
+                    "source_type": "comment",
+                    "source_reference": "Comment 1",
+                }
+            ],
         )
         assert run["step5"]["review"]["status"] == STATUS_NEEDS_REVIEW
         assert [row["host_status"] for row in run["step4"]["unresolved"]] == ["NEEDS_REVIEW"]

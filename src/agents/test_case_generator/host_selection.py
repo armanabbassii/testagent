@@ -214,14 +214,20 @@ def resolve_hosts(step1_result: Any, mappings: list[dict], services: list[dict])
                     f"{decision_id} names {_service_label(decision.get('service'))}, which "
                     "matches no mapped operation or test case of this task."
                 )
-                clarifications.append(
-                    f"The {decision.get('environment')} environment statement {decision_id} "
-                    f'("{_evidence(decision)}") could not be tied to any test case: {reason} '
-                    "Clarify which service it applies to."
-                )
-                issue_reasons.append(
-                    {"kind": CAUSE_UNMATCHED, "decision_ids": [decision_id], "message": reason}
-                )
+                if _clean(decision.get("environment")).lower() == ENVIRONMENT_NORMAL:
+                    warnings.append(
+                        f"{decision_id} is an unmatched normal/default environment statement; "
+                        "ignored because base_url is already the default."
+                    )
+                else:
+                    clarifications.append(
+                        f"The {decision.get('environment')} environment statement {decision_id} "
+                        f'("{_evidence(decision)}") could not be tied to any test case: {reason} '
+                        "Clarify which service it applies to."
+                    )
+                    issue_reasons.append(
+                        {"kind": CAUSE_UNMATCHED, "decision_ids": [decision_id], "message": reason}
+                    )
         else:
             linked = list(case_ids)
             status, reason = DECISION_MATCHED, ""
@@ -244,6 +250,34 @@ def resolve_hosts(step1_result: Any, mappings: list[dict], services: list[dict])
         scope = decision.get("scope")
         rejection = decision.get("rejection") or {}
         message = _clean(rejection.get("message")) or "the statement was rejected"
+        environment = _clean(decision.get("environment")).lower()
+        evidence = decision.get("evidence") if isinstance(decision.get("evidence"), dict) else {}
+        evidence_located = bool(evidence.get("span"))
+        # طبق قاعده: پیش‌فرض base_url است؛ تصمیمِ ردشده‌ی normal نمی‌تواند میزبان را
+        # از پیش‌فرض عوض کند. همچنین تصمیم ردشده‌ای که شاهدش در منبع پیدا نشده
+        # (EVIDENCE_NOT_FOUND/AMBIGUOUS_SOURCE/MISSING_EVIDENCE) یک ادعای تأییدنشده است
+        # و نباید همهٔ تست‌ها را بلوکه کند.
+        if environment == ENVIRONMENT_NORMAL or not evidence_located:
+            reason_suffix = (
+                "; ignored for host selection (normal/default)"
+                if environment == ENVIRONMENT_NORMAL
+                else "; ignored for host selection (unverified evidence)"
+            )
+            warnings.append(
+                f"{decision_id} was rejected ({message}) but cannot be verified as an "
+                "explicit VDI statement; it cannot change any test case host."
+            )
+            decisions.append(
+                {
+                    "id": decision_id,
+                    "status": DECISION_REJECTED,
+                    "scope": scope if scope in (SCOPE_TASK, SCOPE_SERVICE) else "",
+                    "environment": decision.get("environment"),
+                    "matched_test_case_ids": [],
+                    "reason": message + reason_suffix,
+                }
+            )
+            continue
         linked: list[str] = []
         unscoped = False
         if scope == SCOPE_SERVICE:
@@ -254,8 +288,8 @@ def resolve_hosts(step1_result: Any, mappings: list[dict], services: list[dict])
         else:
             unscoped = True
         if unscoped:
-            # دامنه نامعلوم است: هر تست‌کیسی که تصمیمِ سرویسِ معتبرِ خودش را ندارد
-            # ممکن است همان موردِ منظور باشد.
+            # دامنه‌ی نامعلوم است: هر تست‌کیسی که تصمیمِ سرویسِ معتبرِ خودش را ندارد
+            # ممکن است همان سناریو باشد.
             linked = [case_id for case_id in case_ids if case_id not in explicit]
             issue_reasons.append(
                 {
@@ -318,6 +352,56 @@ def resolve_hosts(step1_result: Any, mappings: list[dict], services: list[dict])
     }
 
 
+def _rejected_message(rejected: list[dict]) -> str:
+    parts = []
+    for decision in rejected:
+        decision_id = _clean(decision.get("id")) or "ENV-?"
+        rejection = decision.get("rejection") or {}
+        message = _clean(rejection.get("message")) or "the statement was rejected"
+        parts.append(f"{decision_id}: {message}")
+    return "Rejected environment statement(s) " + "; ".join(parts) + "."
+
+
+def _selection(
+    case_id: str,
+    host_status: str,
+    *,
+    environment: str | None = None,
+    basis: str = BASIS_DEFAULT,
+    decision_ids: list[str] | None = None,
+    causes: list[dict] | None = None,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "test_case_id": case_id,
+        "host_status": host_status,
+        "basis": basis,
+        "decision_ids": decision_ids or [],
+        "review_causes": causes or [],
+    }
+    if host_status == HOST_RESOLVED:
+        env = environment or ENVIRONMENT_NORMAL
+        item["environment"] = env
+        item["variable"] = VARIABLE_FOR_ENVIRONMENT.get(env, BASE_URL)
+    elif environment is not None:
+        item["environment"] = environment
+    return item
+
+
+def _actionable_envs(decisions: list[dict]) -> list[str]:
+    """محیط‌های کنشی: طبق قاعده، پیش‌فرض base_url است و فقط VDI صریح کنش دارد.
+
+    تصمیم‌های normal معادلِ پیش‌فرض هستند و نباید با VDI تضاد بسازند یا میزبان را
+    از پیش‌فرض دور کنند. بنابراین VDI بر normal مقدم است و normal تنها زمانی اثر
+    دارد که هیچ تصمیم VDIای در همان سطح نباشد.
+    """
+    envs = {d.get("environment") for d in decisions}
+    if ENVIRONMENT_VDI in envs:
+        return [ENVIRONMENT_VDI]
+    if ENVIRONMENT_NORMAL in envs:
+        return [ENVIRONMENT_NORMAL]
+    return sorted(e for e in envs if isinstance(e, str) and e)
+
+
 def _select(
     case_id: str,
     service_links: list[tuple[dict, list[str]]],
@@ -325,56 +409,65 @@ def _select(
     rejected: list[dict],
     clarifications: list[str],
 ) -> dict[str, Any]:
+    # تصمیم‌های ردشده‌ی normal معادل پیش‌فرض‌اند و نباید اجرای تست را بلوکه کنند.
+    rejected = [d for d in rejected if d.get("environment") != ENVIRONMENT_NORMAL]
     service = [decision for decision, linked in service_links if case_id in linked]
-    service_envs = sorted({decision.get("environment") for decision in service})
-    task_envs = sorted({decision.get("environment") for decision in task_decisions})
-
-    causes: list[dict] = []
-    if len(service_envs) > 1 or (not service_envs and len(task_envs) > 1):
-        involved = service if service_envs else task_decisions
-        ids = [_clean(decision.get("id")) for decision in involved]
-        level = "service" if service_envs else "task-wide"
-        message = (
-            f"Conflicting {level} environment statements ({', '.join(service_envs or task_envs)}) "
-            f"apply to {case_id}: {', '.join(ids)}."
-        )
-        causes.append({"kind": CAUSE_CONFLICT, "decision_ids": ids, "message": message})
-        clarifications.append(f"{message} Clarify which environment {case_id} must use.")
-    if rejected:
-        ids = [_clean(decision.get("id")) for decision in rejected]
-        causes.append(
-            {
-                "kind": CAUSE_REJECTED,
-                "decision_ids": ids,
-                "message": f"Rejected environment statement(s) {', '.join(ids)} may apply to {case_id}.",
-            }
-        )
-
-    if causes:
-        status = HOST_CONFLICT if causes[0]["kind"] == CAUSE_CONFLICT else HOST_NEEDS_REVIEW
-        return {
-            "test_case_id": case_id,
-            "host_status": status,
-            "decision_ids": [item for cause in causes for item in cause["decision_ids"]],
-            "review_causes": causes,
+    service_envs = _actionable_envs(service)
+    task_envs = _actionable_envs(task_decisions)
+    causes = [
+        {
+            "kind": CAUSE_REJECTED,
+            "decision_ids": [d.get("id") for d in rejected],
+            "message": _rejected_message(rejected),
         }
-
+        for _ in [0]
+        if rejected
+    ]
+    if len(service_envs) > 1 or (not service_envs and len(task_envs) > 1):
+        envs = service_envs or task_envs
+        scope_ids = [d.get("id") for d in (service or task_decisions)]
+        level = "service" if service_envs else "task-wide"
+        clarifications.append(
+            f"Test case {case_id} has conflicting {level} environment statements "
+            f"({', '.join(envs)}): {', '.join(scope_ids)}. No request was generated."
+        )
+        causes.insert(
+            0,
+            {
+                "kind": CAUSE_CONFLICT,
+                "decision_ids": scope_ids,
+                "message": (
+                    f"Conflicting {level} environment statements ({', '.join(envs)}) "
+                    f"apply to {case_id}: {', '.join(scope_ids)}."
+                ),
+            },
+        )
+        return _selection(case_id, HOST_CONFLICT, causes=causes)
+    if causes:
+        return _selection(case_id, HOST_NEEDS_REVIEW, causes=causes)
     if service_envs:
-        environment, basis, used = service_envs[0], BASIS_SERVICE, service
-    elif task_envs:
-        environment, basis, used = task_envs[0], BASIS_TASK, task_decisions
-    else:
-        environment, basis, used = ENVIRONMENT_NORMAL, BASIS_DEFAULT, []
-    return {
-        "test_case_id": case_id,
-        "host_status": HOST_RESOLVED,
-        "variable": VARIABLE_FOR_ENVIRONMENT[environment],
-        "environment": environment,
-        "basis": basis,
-        "decision_ids": [_clean(decision.get("id")) for decision in used],
-        "review_causes": [],
-    }
-
+        environment = service_envs[0]
+        basis_decisions = [d for d in service if d.get("environment") == environment] or service
+        return _selection(
+            case_id,
+            HOST_RESOLVED,
+            environment=environment,
+            basis=BASIS_SERVICE,
+            decision_ids=[d.get("id") for d in basis_decisions],
+        )
+    if task_envs:
+        environment = task_envs[0]
+        basis_decisions = [
+            d for d in task_decisions if d.get("environment") == environment
+        ] or task_decisions
+        return _selection(
+            case_id,
+            HOST_RESOLVED,
+            environment=environment,
+            basis=BASIS_TASK,
+            decision_ids=[d.get("id") for d in basis_decisions],
+        )
+    return _selection(case_id, HOST_RESOLVED)
 
 def _service_label(service: object) -> str:
     service = service if isinstance(service, dict) else {}

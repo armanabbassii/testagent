@@ -21,6 +21,7 @@ from src.agents.test_case_generator.environment_decisions import (
     REJECT_MISSING_EVIDENCE,
     REJECT_MISSING_SERVICE,
     REJECT_UNKNOWN_SOURCE_TYPE,
+    STATUS_ACCEPTED,
     extract_environment_decisions,
     normalize_for_match,
     without_environment_fields,
@@ -131,6 +132,28 @@ class TestAcceptedEvidence:
         )["environment_decisions"]
         assert record["test_case_ids"] == ["TC-002"]
         assert any("TC-9" in warning for warning in record["warnings"])
+
+    def test_a_context_scoped_service_statement_keeps_its_service(self):
+        """طبقهبندیِ service با تکیه بر جملۀ مجاور، بیصدا به task تبدیل نمیشود."""
+        source = TaskSource(
+            "comment",
+            "10009",
+            "Comment 9",
+            "The admin report endpoint returns voucher totals.\nIt must run in VDI.",
+        )
+        (record,) = _extract(
+            _decision(
+                scope="service",
+                service={"method": "", "path": "", "name": "admin report"},
+                evidence="It must run in VDI.",
+                source_type="comment",
+                source_reference="Comment 9",
+            ),
+            sources=(source,),
+        )["environment_decisions"]
+        assert record["status"] == STATUS_ACCEPTED
+        assert record["scope"] == "service"
+        assert record["service"]["name"] == "admin report"
 
 
 class TestNormalization:

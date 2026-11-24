@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 DIAG_STAGE_DIRECT = "direct"
 DIAG_STAGE_PLAN = "plan"
 DIAG_STAGE_EXPAND = "expand"
+DIAG_STAGE_CONDENSE = "condense"
 
 OUTCOME_SUCCESS = "success"
 OUTCOME_TRUNCATED = "truncated"
@@ -73,6 +74,7 @@ def response_metadata(raw: object) -> dict[str, Any]:
         "finish_reason": finish_reason,
         "prompt_tokens": getattr(raw, "prompt_tokens", None),
         "completion_tokens": getattr(raw, "completion_tokens", None),
+        "reasoning_tokens": getattr(raw, "reasoning_tokens", None),
         "total_tokens": getattr(raw, "total_tokens", None),
         "response_id": getattr(raw, "response_id", None) or None,
         "response_chars": len(raw) if isinstance(raw, str) else None,
@@ -189,6 +191,7 @@ __all__ = [
     "OUTCOME_OTHER",
     "OUTCOME_SUCCESS",
     "OUTCOME_TRUNCATED",
+    "DIAG_STAGE_CONDENSE",
     "DIAG_STAGE_DIRECT",
     "DIAG_STAGE_EXPAND",
     "DIAG_STAGE_PLAN",
