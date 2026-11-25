@@ -197,7 +197,9 @@ class TestStaleJiraInput:
         load_jira_task(state, "DEMO-8")
 
         assert state.is_out_of_date(1)
-        assert state.pending_input_changes(1) == ["Task Description", "Jira issue"]
+        # Task description text is identical because Jira boilerplate was removed;
+        # the Jira issue identity still changed.
+        assert state.pending_input_changes(1) == ["Jira issue"]
 
     def test_a_different_issue_with_identical_text_is_still_a_change(self, importer, fakes):
         state = WorkflowState()
@@ -229,9 +231,10 @@ class TestPipelineCompatibility:
         execute_step(1, state)
 
         received = fakes.last(1)["task_description"]
-        assert received.startswith("# Task DEMO-7: Voucher details for admins")
-        assert "## Description (original requirement)" in received
+        assert "Admins can see voucher details." in received
         assert "### Attachment: curl.txt" in received
+        assert "## Description (original requirement)" not in received
+        assert "How to read this task" not in received
 
     def test_run_all_runs_every_step_from_jira_input(self, importer, fakes):
         state = WorkflowState()

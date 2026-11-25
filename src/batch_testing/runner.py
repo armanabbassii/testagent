@@ -747,6 +747,10 @@ class BatchRunner:
             ),
             "the blocked execution",
         )
+        try:
+            self._record_test_library(store.get_execution(execution.id))
+        except Exception:  # noqa: BLE001
+            pass
         raise _Stop(status, problem)
 
     def _next_execution(
@@ -855,6 +859,14 @@ class BatchRunner:
                 f"Persisting the execution phase failed ({type(exc).__name__}).",
             )
 
+    def _record_test_library(self, execution: Any) -> None:
+        try:
+            from src.testcase_box.test_library import record_batch_execution
+
+            record_batch_execution(execution)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _persist(
         self,
         store: BatchStore,
@@ -863,10 +875,12 @@ class BatchRunner:
         failure: str,
         runner_stopped: bool,
     ) -> None:
-        def finish(status: str, **fields: Any) -> None:
+        def finish(status: str, **fields: Any):
             try:
-                store.finish_execution(execution_id, status, owner_token=self.token, **fields)
-            except OwnershipError as exc:  # بی‌lease هیچ چیزی نوشته نشد
+                return store.finish_execution(
+                    execution_id, status, owner_token=self.token, **fields
+                )
+            except OwnershipError as exc:  # lease lost
                 raise _Stop(RESULT_LEASE_LOST, LEASE_LOST_MESSAGE) from exc
             except _STORAGE_ERRORS as exc:
                 raise _Stop(
@@ -876,17 +890,17 @@ class BatchRunner:
 
         current = store.get_execution(execution_id)
         if outcome is None:
-            finish(
+            finished = finish(
                 EXEC_ERROR,
                 phase=current.phase,
                 error_stage=current.phase,
                 error_kind=ERROR_RUNNER_EXCEPTION,
                 error_message=f"The issue executor raised {failure}.",
             )
+            self._record_test_library(finished)
             return
         status, fields = outcome.status, outcome.storage_fields()
         if runner_stopped and status == EXEC_CANCELLED:
-            # resume باید این issue را دوباره اجرا کند
             status = EXEC_INTERRUPTED
             gate_stopped = bool(self._gate_failure) or (
                 self._monitor is not None
@@ -901,9 +915,9 @@ class BatchRunner:
                 else "The runner stopped this execution.",
             )
         try:
-            finish(status, **fields)
-        except ValueError:  # نتیجه با قواعدِ BatchStore نمی‌خواند — خطای فنی، نه حدس
-            finish(
+            finished = finish(status, **fields)
+        except ValueError:
+            finished = finish(
                 EXEC_ERROR,
                 phase=PHASE_FINALIZE,
                 error_stage=PHASE_FINALIZE,
@@ -911,6 +925,7 @@ class BatchRunner:
                 error_message="The issue executor returned an outcome the store rejected.",
                 artifact_dir=outcome.artifact_dir,
             )
+        self._record_test_library(finished)
 
 
 def _rerun(latest: Execution) -> bool:

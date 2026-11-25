@@ -197,23 +197,18 @@ cat "$(python -c 'import certifi; print(certifi.where())')" certum-dv-tls-g2-r39
 ## F. متنی که قدمِ اول می‌گیرد
 
 ```
-# Task PROJ-123: <عنوان>
-Source: jira PROJ-123 (https://<jira>/browse/PROJ-123) · type: Story · status: …
+<متن توضیحات تسک / Description>
 
-How to read this task: the Description is the original requirement. Comments …
-
-## Description (original requirement)
-…
 ## Comments (N, oldest first)
 ### Comment 1 — <نویسنده>, 2026-10-14 18:09 +03:30
 …
+
 ## Attachments (1 processed, 1 not processed)
 ### Attachment: sample.json (application/json, 120 bytes)
 ~~~~json
 …
 ~~~~
 ### Attachments not processed
-- shot.png: unsupported file type — …
 ```
 
 پرامپت‌های قدمِ اول (`step1_task_analysis.md`، `step1_task_plan.md`) بخشِ

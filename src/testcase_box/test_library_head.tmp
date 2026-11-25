@@ -1,0 +1,72 @@
+﻿"""Ø«Ø¨Øª Ø±Ú©ÙˆØ±Ø¯Ù‡Ø§ÛŒ Test Library Ø¨Ø±Ø§ÛŒ wizard ØªÚ©â€Œissue Ùˆ Ø§Ø¬Ø±Ø§ÛŒ Batch.
+
+Ø§ÛŒÙ† Ù…Ø§Ú˜ÙˆÙ„ ÙÙ‚Ø· Ù†Ú¯Ø§Ø´Øª/Ø«Ø¨Øª Ø±Ø§ Ø§Ù†Ø¬Ø§Ù… Ù…ÛŒâ€ŒØ¯Ù‡Ø¯Ø› Ø§Ø¬Ø±Ø§ ÛŒØ§ UI ØªØµÙ…ÛŒÙ…â€ŒÚ¯ÛŒØ±ÛŒ Ù†Ù…ÛŒâ€ŒÚ©Ù†Ø¯.
+Ù†ÙˆØ´ØªÙ† Ø¯Ø± Box DB best-effort Ø§Ø³Øª ØªØ§ Ù…Ø³ÛŒØ± Ø§ØµÙ„ÛŒ Ø§Ø¬Ø±Ø§ Ø±Ø§ Ù†Ø´Ú©Ù†Ø¯.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+from src.testcase_box.db import DEFAULT_DB_PATH
+from src.testcase_box.models import (
+    TEST_LIBRARY_SOURCE_BATCH,
+    TEST_LIBRARY_SOURCE_SINGLE_ISSUE,
+)
+from src.testcase_box.storage import BoxStore
+
+logger = logging.getLogger(__name__)
+
+MAX_COLLECTION_BYTES = 2_000_000
+
+
+def _safe_read_json(path: str | Path | None) -> dict[str, Any] | None:
+    if not path:
+        return None
+    try:
+        candidate = Path(path)
+        if not candidate.exists() or not candidate.is_file():
+            return None
+        if candidate.stat().st_size > MAX_COLLECTION_BYTES:
+            return None
+        payload = json.loads(candidate.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def record_wizard_step(
+    *,
+    box_db_path: Path | str = DEFAULT_DB_PATH,
+    run_id: str,
+    step: int,
+    sequence: int,
+    status: str,
+    title: str,
+    summary: dict[str, Any] | None = None,
+    collection: dict[str, Any] | None = None,
+) -> None:
+    """Ø«Ø¨Øª Ø±Ú©ÙˆØ±Ø¯ Ø§Ø¬Ø±Ø§ÛŒ ÛŒÚ© Ù‚Ø¯Ù… wizard ØªÚ©â€Œissue (best-effort)."""
+    source_ref = f"{run_id}:step:{int(step)}:seq:{int(sequence)}"
+    payload = dict(summary or {})
+    payload.setdefault("workflow_run_id", run_id)
+    payload.setdefault("step", int(step))
+    payload.setdefault("sequence", int(sequence))
+    try:
+        with BoxStore.open(box_db_path) as store:
+            store.upsert_test_library_record(
+                source_kind=TEST_LIBRARY_SOURCE_SINGLE_ISSUE,
+                source_ref=source_ref,
+                title=title,
+                status=status,
+                summary=payload,
+                collection=collection,
+            )
+    except Exception:  # noqa: BLE001
+        logger.warning("Failed to record wizard test library entry", exc_info=True)
+
+
+

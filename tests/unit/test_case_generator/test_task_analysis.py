@@ -812,7 +812,6 @@ class TestTaskAnalysisGenerator:
         filler = "Implement pagination when listing vouchers in the admin panel.\n"
         task = (
             "# Task BIG: voucher report\n\n"
-            "## Description (original requirement)\n"
             + filler * 3_000
             + "\n## Comments (1, oldest first)\n\n"
             "### Comment 9 — tester, today\n\n"

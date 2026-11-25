@@ -146,7 +146,10 @@ class TestSuccessfulImport:
     def test_the_task_description_keeps_the_origin_of_each_part(self, server):
         text = _import(server).task_input.to_task_description()
 
-        assert text.startswith("# Task DEMO-7: Add an endpoint for voucher types\n")
+        assert text.startswith("Add two APIs for types.")
+        assert "# Task DEMO-7" not in text
+        assert "How to read this task" not in text
+        assert "## Description (original requirement)" not in text
         assert "## Comments (3, oldest first)" in text
         assert "### Attachment: curl.txt" in text
         assert "- ExcelType.txt: failed" in text

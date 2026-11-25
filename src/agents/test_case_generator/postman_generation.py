@@ -80,6 +80,7 @@ from src.agents.test_case_generator.testcase_generator import (
     TestCase,
     TestCaseSuite,
 )
+from src.agents.test_case_generator.body_field_defaults import apply_body_field_defaults
 from src.agents.test_case_generator.variable_dependencies import (
     SCOPE_GLOBAL,
     VariableInstructionError,
@@ -745,6 +746,16 @@ def _build_request_case(
     if design:
         _apply_design_values(
             design, references, path_params, query_params, headers, body, notes
+        )
+
+    replaced = apply_body_field_defaults(
+        body,
+        case_type=case_type,
+        protected_paths=set(references.get("body", {})),
+    )
+    if replaced:
+        notes.append(
+            f"Applied {replaced} body field default(s) from data/body_field_defaults.json."
         )
 
     unfilled = unfilled_required_parameters(operation, path_params, query_params, headers)

@@ -74,19 +74,23 @@ _TYPE_LABELS = {
 }
 
 # اسکوپ‌های ذخیره‌سازیِ متغیر → تابعِ متناظر در Postman
+# ????????? ?????????? ????? ? ???? ?????? ?? Postman
 _SCOPE_SETTERS = {
     "global": "pm.globals.set",
-    "collection": "pm.collectionVariables.set",
+    "environment": "pm.environment.set",
+    "collection": "pm.environment.set",
 }
 _SCOPE_GETTERS = {
     "global": "pm.globals.get",
-    "collection": "pm.collectionVariables.get",
+    "environment": "pm.environment.get",
+    "collection": "pm.environment.get",
 }
 _SCOPE_UNSETTERS = {
     "global": "pm.globals.unset",
-    "collection": "pm.collectionVariables.unset",
+    "environment": "pm.environment.unset",
+    "collection": "pm.environment.unset",
 }
-_DEFAULT_SCOPE = "collection"
+_DEFAULT_SCOPE = "environment"
 
 # پارامترِ مسیر به شکلِ {name} در path
 _PATH_VAR_RE = re.compile(r"\{([^{}]+)\}")
@@ -866,7 +870,7 @@ class PostmanBuilder:
 
         اسکوپ تعیین می‌کند کدام API استفاده شود:
             global     → pm.globals.set(...)
-            collection → pm.collectionVariables.set(...)   (پیش‌فرض)
+            environment → pm.environment.set(...)   (پیش‌فرض)
 
         منبع (source) تعیین می‌کند مقدار از کجا خوانده شود:
             body   → jsonData.<json_path>            (پیش‌فرض، رفتارِ قبلی)
@@ -901,8 +905,10 @@ class PostmanBuilder:
 
     @staticmethod
     def _scope(item: dict) -> str:
-        """اسکوپِ یک save/required — مقدارِ ناشناخته همان پیش‌فرض (collection) است."""
+        """اسکوپِ یک save/required — مقدارِ ناشناخته همان پیش‌فرض (environment) است."""
         scope = str(item.get("scope") or _DEFAULT_SCOPE).strip().lower()
+        if scope == "collection":
+            return "environment"
         return scope if scope in _SCOPE_SETTERS else _DEFAULT_SCOPE
 
     @staticmethod

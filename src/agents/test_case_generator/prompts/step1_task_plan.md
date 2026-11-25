@@ -134,7 +134,7 @@ IMPORTED ISSUES
 ==================================================
 
 A Jira-style task starts with "# Task <KEY>: <title>".
-"## Description (original requirement)" is the primary source of
+The task description is the primary source of
 requirements. "## Comments" are oldest first and change requirements only
 when they explicitly complete, correct or replace them; the newer explicit
 statement wins. "## Attachments" holds supporting samples inside ~~~~

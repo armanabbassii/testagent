@@ -1,0 +1,92 @@
+﻿def _render_test_collection() -> None:
+    st.subheader("Test Collection", anchor=False)
+    st.caption(
+        "Items copied from Test Library. Copying keeps the original Test Library record."
+    )
+
+    if not DB_PATH.exists():
+        st.info(
+            "No Test Collection items yet. Add records from Test Library first.",
+            icon=":material/inventory_2:",
+        )
+        return
+
+    try:
+        with BoxStore.open(DB_PATH) as store:
+            records = store.list_test_collection_records(limit=300)
+    except (StorageError, sqlite3.Error) as exc:
+        st.error(
+            f"Could not load Test Collection ({type(exc).__name__}).",
+            icon=":material/error:",
+        )
+        return
+
+    if not records:
+        st.info(
+            "Test Collection is empty. Use 'Add to Test Collection' on a Test Library record.",
+            icon=":material/inventory_2:",
+        )
+        return
+
+    rows = []
+    for r in records:
+        summary = r.summary if isinstance(r.summary, dict) else {}
+        step_info = summary.get("issue_key") or summary.get("last_step") or summary.get("step") or ""
+        attempt_or_seq = summary.get("attempt")
+        if attempt_or_seq is None:
+            steps = summary.get("steps")
+            if isinstance(steps, dict) and steps:
+                attempt_or_seq = len(steps)
+            else:
+                attempt_or_seq = summary.get("sequence", "")
+        rows.append(
+            {
+                "Updated": r.updated_at,
+                "Source": r.source_kind,
+                "Status": r.status,
+                "Title": r.title,
+                "Issue/Step": step_info,
+                "Batch/Run": summary.get("batch_id") or summary.get("workflow_run_id") or "",
+                "Attempt/Steps": attempt_or_seq,
+                "Has Postman": "Yes" if r.collection else "No",
+                "Source Record": r.source_record_id,
+                "ID": r.id,
+            }
+        )
+    st.dataframe(
+        pd.DataFrame(rows),
+        hide_index=True,
+        use_container_width=True,
+        key="box_test_collection_table",
+    )
+
+    selected_id = st.selectbox(
+        "Collection record details",
+        options=[r.id for r in records],
+        format_func=lambda rid: next(
+            (
+                f"#{r.id} {r.source_kind} {r.status} - {r.title}"
+                for r in records
+                if r.id == rid
+            ),
+            str(rid),
+        ),
+        key="box_test_collection_selected",
+    )
+    selected = next((r for r in records if r.id == selected_id), None)
+    if selected is None:
+        return
+    with st.container(border=True):
+        st.markdown(f"**#{selected.id} {selected.title}**")
+        st.caption(
+            f"{selected.source_kind} ? {selected.status} ? source record #{selected.source_record_id} ? updated {selected.updated_at}"
+        )
+        st.json(selected.summary, expanded=False)
+        if selected.collection:
+            with st.expander("Postman output / collection", expanded=False):
+                st.json(selected.collection, expanded=False)
+        else:
+            st.caption("No Postman output captured for this record.")
+
+
+

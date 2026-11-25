@@ -580,3 +580,92 @@ C:\agent\agents\
 - **تأیید:** `uv run ruff check src/agents/test_case_generator/host_selection.py tests/unit/test_case_generator/test_host_selection.py tests/unit/test_case_generator/test_host_propagation.py` pass؛ `test_host_selection.py + test_environment_decisions.py` → **94 passed**؛ `test_host_propagation.py` → **20 passed**؛ `uv run pytest -q --no-cov tests/unit/test_case_generator` → **1495 passed**.
 
 _(پایان ورودیهای ثبتشده؛ ورودی بعدی را در همینجا اضافه کنید.)_
+
+### 2026-11-25 – TestCase Box: Test Library (part 1) برای wizard تک‌issue و Batch
+
+- **هدف/اسکوپ:** ثبت رکوردهای اجرایی در Test Library داخل TestCase Box؛ فقط اسکوپ Box و hookهای حداقلی ثبت. خارج از اسکوپ: موتور اجرای جدید، تغییر رفتار سایر بخش‌ها، نوشتن SQL/Newman مستقیم در UI.
+- **منبع رکوردها (طبق تصمیم کاربر):**
+  - **Single-issue wizard:** هر اجرای wizard تک‌issue (مرحله‌ای یا Run All) ثبت می‌شود؛ نیومن الزامی نیست. اگر خروجی Postman رسید، در رکورد ذخیره می‌شود.
+  - **Batch testing:** تست‌های اجراشده تسک‌های تخته/اجراهای Batch با همه وضعیت‌های نهایی (PASS/FAIL/ERROR/INTERRUPTED/CANCELLED/NOT_EXECUTED/...) ثبت می‌شوند.
+- **طراحی داده/ذخیره‌سازی:**
+  - `src/testcase_box/models.py`: اضافه شدن `TEST_LIBRARY_SOURCE_SINGLE_ISSUE`، `TEST_LIBRARY_SOURCE_BATCH`، `TEST_LIBRARY_SOURCES` و dataclass `TestLibraryRecord`.
+  - `src/testcase_box/migrations.py`: migration v5 `test library records` با جدول `box_test_library_records`، یکتایی `(source_kind, source_ref)`، ایندکس‌های `kind+updated_at` و `status+updated_at`، و JSON checks برای `summary_json/collection_json`. `LATEST_VERSION` اکنون 5 است.
+  - `src/testcase_box/storage.py`: loader `_test_library_record` و APIهای `upsert_test_library_record/get_test_library_record/list_test_library_records`؛ upsert idempotent روی `(source_kind, source_ref)`، اعتبارسنجی source/title/status/JSON.
+  - `src/testcase_box/test_library.py`: helper best-effort برای نگاشت/ثبت wizard و batch؛ خطاهای ثبت library نباید اجرای اصلی را بشکنند. `record_batch_execution` خلاصه execution و در صورت وجود collection/report JSON کوچک را می‌خواند (حد اندازه محافظت‌شده).
+- **Hookهای ثبت:**
+  - **Wizard:** `ui/workflow.py` شناسه `library_run_id` و شمارنده `library_seq` گرفت (reset آنها را تازه می‌کند). `ui/pipeline.py` پس از هر `execute_step` ثبت‌شده (completed/failed/blocked) رکورد Test Library می‌نویسد؛ شامل step/status/error/task snippet/run_in_progress و در صورت رسیدن به Step 4/5، Postman collection از `state.results[4].collection`.
+  - **Batch:** `src/batch_testing/runner.py` پس از `finish_execution` موفق در `_persist` و مسیر `_block` رکورد را به Box Test Library ثبت می‌کند؛ `src/batch_testing/recovery.py` برای executionهای INTERRUPTED/CANCELLED ناشی از recovery نیز best-effort ثبت می‌کند. ثبت با import محلی انجام می‌شود تا coupling سخت کم بماند.
+- **UI Box:**
+  - `ui/box_app.py` سکشن جدید **Test Library** اضافه شد (کنار Library/Import/Run tests/Runs). جدول رکوردها، فیلتر source/status، جزئیات summary JSON و نمایش Postman output/collection در expander در صورت وجود. بدون SQL/Newman مستقیم؛ از `BoxStore.list_test_library_records` استفاده می‌کند.
+- **تست/اعتبارسنجی:**
+  - تست جدید: `tests/unit/testcase_box/test_test_library_records.py` (upsert/list/get-by-source, helper wizard, helper batch) – **3 passed**.
+  - به‌روزرسانی تست‌های frozen migration: `tests/unit/testcase_box/test_migration_v4.py` با LATEST_VERSION=5 و انتظار schema نسخه 5 هماهنگ شد – **9 passed**.
+  - `uv run ruff check` روی فایل‌های touched و تست‌های جدید pass.
+  - `uv run pytest -q --no-cov tests/unit/testcase_box` – **1024 passed, 3 skipped**.
+  - `uv run pytest -q --no-cov tests/unit/batch_testing/test_runner.py` – **66 passed, 1 flaky failure** در `TestAuthentication::test_the_token_never_reaches_the_database` به‌علت `FileNotFoundError` روی فایل موقت `*-SHM.tmp` هنگام خواندن بایت‌های DB؛ اجرای تکی همان تست **1 passed** شد (غیرمرتبط با تغییرات Test Library).
+- **یافته/ریسک:**
+  - `validate_title` در Box فقط یک آرگومان می‌گیرد و void است؛ استفاده اشتباه اولیه `validate_title(..., title)` باعث TypeError شد و اصلاح شد به normalize+`validate_title(title)`.
+  - رکورد wizard فعلاً per-step execution ثبت می‌شود (برای Run All چند رکورد مرحله‌ای)؛ این پوشش «مرحله‌ای یا Run All» را می‌دهد ولی اگر بعداً نیاز به یک رکورد تجمیعی Run All باشد، می‌توان یک source_ref جدا برای summary Run All اضافه کرد.
+  - فایل‌های swagger کاربر تغییر داده نشدند. برای اعمال رفتار UI باید Streamlit restart شود: `uv run --group ui streamlit run ui/app.py`.
+
+### 2026-11-25 — TestCase Box: Test Collection + Run with Newman
+
+- **هدف:** تکمیل جریان Test Library → Test Collection در TestCase Box و افزودن اجرای Newman برای همه آیتم‌های Test Collection؛ بدون تغییر رفتار سایر بخش‌ها.
+- **Test Collection (v6/v7):**
+  - `src/testcase_box/migrations.py`: migration v6 جدول `box_test_collection_records` با `source_record_id` یکتا (کپی از Test Library). migration v7 بازسازی جدول با `origin` (`TEST_LIBRARY`/`POSTMAN`)، `source_record_id` nullable، ایندکس یکتای partial روی `source_record_id WHEN NOT NULL`، و ایندکس `origin+updated_at`. `LATEST_VERSION=7`.
+  - `src/testcase_box/models.py`: `TestCollectionRecord` با `origin`, `source_record_id: int | None`؛ ثابت‌های `TEST_COLLECTION_ORIGIN_TEST_LIBRARY/POSTMAN`.
+  - `src/testcase_box/storage.py`: `add_test_library_record_to_collection` (idempotent بر اساس `source_record_id`, origin=`TEST_LIBRARY`)، `get/list_test_collection_record(s)`، و `add_postman_collection_to_collection` برای import مستقیم JSON کالکشن Postman (origin=`POSTMAN`, `source_kind=POSTMAN_COLLECTION`).
+  - `ui/box_app.py`: سکشن جدید `Test Collection`؛ دکمه `Add to Test Collection` در جزئیات Test Library (کپی بدون حذف از Test Library)؛ فرم import Postman collection؛ جدول با ستون `Origin` (`postman`/`test library`)؛ آیتم `Library` از navigation مخفی شد و انتخاب قدیمی به `Test Library` هدایت می‌شود.
+- **Run all with Newman:**
+  - `ui/box_app.py`: دکمه `Run all with Newman` در Test Collection. برای هر رکورد دارای `collection`، کالکشن در `data/testcase_box/test_collection_runs/<UTC>/item_<id>/collection.json` نوشته می‌شود و با `NewmanExecutionEngine().run(NewmanRunRequest.for_dev(...))` اجرا می‌شود؛ رکوردهای بدون collection به‌صورت `SKIPPED` گزارش می‌شوند. هر دو origin (`postman` و `test library`) اجرا می‌شوند.
+  - خروجی UI: جدول خلاصه همه اجراها + expander هر آیتم با دانلود artifactهای Newman (`newman-report.html/json`, `stdout/stderr.log`, `result.json`) و embed گزارش HTML همان گزارش Newman/htmlextra. نتایج در session state نگه داشته می‌شوند؛ فایل‌ها روی دیسک می‌مانند.
+- **تست‌ها:**
+  - `tests/unit/testcase_box/test_test_library_records.py`: پوشش idempotent copy به Test Collection و import Postman.
+  - `tests/unit/testcase_box/test_test_collection_newman.py`: mock اجرای Newman برای رکوردهای دارای collection و skip رکورد بدون collection.
+  - `tests/unit/testcase_box/test_migration_v4.py`: همگام با `LATEST_VERSION=7`.
+  - اعتبارسنجی: `uv run ruff check ...` pass؛ `uv run pytest -q --no-cov tests/unit/testcase_box` → **1026 passed, 3 skipped**.
+- **حذف از Test Collection:** دکمه `Delete from Test Collection` در جزئیات رکورد اضافه شد؛ حذف شامل ردیف DB (`box_test_collection_records`) + پاک‌سازی artifactهای Newman تولیدشده برای همان رکورد در `data/testcase_box/test_collection_runs/*/item_<id>` + حذف نتیجه مربوطه از session state است.
+- **نکته عملیاتی:** بعد از تغییر کد UI باید Streamlit ری‌استارت شود: `uv run --group ui streamlit run ui/app.py`.
+
+### 2026-11-25 — Postman script variable save scope: environment
+
+- **درخواست:** اسکریپت‌های ذخیره متغیر نباید از `pm.collectionVariables` استفاده کنند؛ مقدار باید در environment ذخیره شود.
+- **تغییر:** `src/agents/test_case_generator/postman_builder.py` — نگاشت scopeها به‌روزرسانی شد: `environment` و `collection` هر دو به `pm.environment.set/get/unset` نگاشت می‌شوند؛ `global` همچنان `pm.globals.*`. پیش‌فرض `_DEFAULT_SCOPE` از `collection` به `environment` تغییر کرد.
+- **تست‌ها:** `tests/unit/test_case_generator/test_postman_builder.py`, `test_postman_generation.py`, `test_variable_dependencies.py` به‌روزرسانی شدند؛ اجرای هدفمند **227 passed**.
+- **نکته:** تشخیص `collectionVariables` در readiness/scripts testcase_box عمدی حفظ شد (برای اسکریپت‌های کاربر/قدیمی).
+
+### 2026-11-25 — UI font: Calibri
+
+- **درخواست:** فونت پروژه Calibri شود.
+- **تغییر:** `.streamlit/config.toml` فونت اصلی به `Calibri, 'Segoe UI', sans-serif` تغییر کرد؛ `src/api/static/index.html` متغیر `--sans` به Calibri به‌روزرسانی شد.
+- **نکته:** برای اعمال در Streamlit نیاز به ری‌استارت است.
+
+### 2026-11-25 — Step 4 body field defaults (providerId/webServices)
+
+- **درخواست:** برای برخی عملیات‌ها (مثل create/edit serviceSet) کاربر داده معتبر ثابت می‌دهد تا در body همیشه جایگزین شود؛ هدف رفع پر کردن دستی curlها و امکان اجرای Newman.
+- **پیاده‌سازی MVP:** فایل کانفیگ `data/body_field_defaults.json` با قواعد `{field, value, apply_to, enabled}`. ماژول جدید `src/agents/test_case_generator/body_field_defaults.py` قواعد را load/validate می‌کند (cache با mtime) و `apply_body_field_defaults` به‌صورت بازگشتی روی dict/list، فقط وقتی key وجود دارد، مقدار را جایگزین می‌کند؛ pathهای محافظت‌شده (dependency targetهای body) overwrite نمی‌شوند.
+- **Hook در Step 4:** `src/agents/test_case_generator/postman_generation.py` در `_build_request_case` بعد از اعمال `request_values` طراحی و قبل از بررسی پارامترهای unfilled، قواعد را اعمال می‌کند. اولویت موثر: `swagger body -> design request_values -> body field defaults (positive, non-dependency) -> data dependencies` همچنان برنده‌اند چون dependency pathها protected هستند. یادداشت `Applied N body field default(s)...` به assumptions اضافه می‌شود.
+- **مقادیر پیش‌فرض کاربر:** `providerId=33136`, `webServices=[{id:393453,version:2},{id:391282,version:2}]`, `apply_to=["positive"]`.
+- **تست‌ها:** `tests/unit/test_case_generator/test_body_field_defaults.py` (8 passed)؛ رگرسیون هدفمند `test_postman_generation.py + test_postman_builder.py + test_variable_dependencies.py + test_body_field_defaults.py` = **235 passed**. `ruff check` روی فایل‌های touched pass.
+- **نکته:** قواعد فقط فیلدهای موجود را جایگزین می‌کنند (add-if-missing ندارند)؛ پیش‌فرض روی `positive` است تا intent تست‌های negative/boundary خراب نشود. برای اعمال روی collectionهای قدیمی باید regenerate شود.
+
+### 2026-11-25 — Streamlit header logo
+
+- **درخواست:** لوگوی هدر Streamlit بهتر و بدون مشکی باشد.
+- **تغییر:** `ui/assets/logo.svg` اضافه شد (گرادیان teal، علامت سفید/فیروزه‌ای، بدون رنگ مشکی) و در `ui/app.py` با `st.logo(...)` در هدر/سایدبار ست شد.
+- **نکته:** برای مشاهده، Streamlit ری‌استارت شود.
+
+### 2026-11-25 — حذف boilerplate قالب Jira در Task Description
+
+- **درخواست:** هنگام خواندن تسک از Jira، پیام‌های اضافی اول تسک نمایش داده نشود: `# Task ...`, `Source: ...`, `How to read this task...`, `## Description (original requirement)`.
+- **تغییرات:** `src/task_sources/task_input.py` دیگر هدر/راهنما/عنوان Description را تولید نمی‌کند؛ خروجی `to_task_description()` با بدنه Description شروع می‌شود و فقط بخش‌های Comments/Attachments در صورت وجود می‌آیند. `_READING_GUIDE` حذف شد. `src/agents/test_case_generator/task_condenser.py` برای تسک‌های ساختاریافته، محتوای قبل از اولین بخش را به‌عنوان Description می‌پذیرد و خطوط هدر قدیمی را نادیده می‌گیرد (سازگاری عقب‌رو). پرامپت‌های Step 1 و داک `docs/architecture/jira-integration.md` هم‌راستا شدند.
+- **اثر تست/UI:** تست‌هایی که فرمت قدیمی را انتظار داشتند به‌روزرسانی شدند (`tests/unit/task_sources/test_task_input.py`, `test_jira_importer.py`, `test_task_condenser.py`, `tests/unit/ui/test_jira_input.py`, `tests/unit/test_case_generator/test_document_urls.py`, `test_task_analysis.py`). چون هویت Jira دیگر در متن Task Description تکرار نمی‌شود، تغییر issue با محتوای یکسان فقط `Jira issue` را stale می‌کند، نه `Task Description`.
+- **اعتبارسنجی:** `uv run pytest -q --no-cov tests/unit/task_sources tests/unit/test_case_generator/test_task_condenser.py tests/unit/ui/test_jira_input.py tests/unit/test_case_generator/test_document_urls.py tests/unit/test_case_generator/test_task_analysis.py` → **539 passed**. `ruff check` روی فایل‌های touched پاس.
+- **نکته:** برای مشاهده در UI، Streamlit ری‌استارت شود.
+
+### 2026-11-25 — تفکیک منوی TestCase Box به سه منوی جداگانه
+
+- **درخواست:** `Test Library`، `Test Collection` و `Runs` به‌عنوان سه منوی جدا در navigation نمایش داده شوند و منوی کلی `TestCase Box` حذف شود.
+- **تغییرات UI:** در `ui/app.py` صفحه `TestCase Box` با سه `st.Page` جداگانه جایگزین شد: `Test Library` (`test-library`)، `Test Collection` (`test-collection`)، `Runs` (`runs`). در `ui/box_app.py` رندرکننده‌های صفحه‌ای `render_test_library_page`، `render_test_collection_page`، `render_runs_page` اضافه شدند؛ `render()` قدیمی برای سازگاری تست/standalone حفظ شد.
+- **تست‌ها:** `tests/unit/ui/test_box_app.py` برای ساختار nav جدید به‌روزرسانی شد. اعتبارسنجی: `uv run pytest -q --no-cov tests/unit/ui/test_box_app.py tests/unit/ui/test_box_execution.py tests/unit/ui/test_box_import.py` → **83 passed**. `ruff check` روی فایل‌های touched پاس.
+- **نکته:** برای مشاهده در UI، Streamlit ری‌استارت شود.

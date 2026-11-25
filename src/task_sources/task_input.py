@@ -38,12 +38,6 @@ ATTACHMENT_STATUS_LABELS: dict[str, str] = {
     ATTACHMENT_FAILED: "failed",
 }
 
-_READING_GUIDE = (
-    "How to read this task: the Description is the original requirement. Comments "
-    "are later discussion in time order — they may clarify or change the requirement, "
-    "but not every comment is a requirement. Attachments are supporting material "
-    "(examples, samples, notes) and are not authoritative on their own."
-)
 
 
 @dataclass(frozen=True)
@@ -102,22 +96,7 @@ class TaskInput:
 
     def to_task_description(self) -> str:
         """متنِ ساختاریافته‌ی ورودیِ «Task Description»ِ قدمِ اول."""
-        reference = self.source_reference or self.source
-        lines = [f"# Task {reference}: {self.title}".rstrip()]
-        origin = f"Source: {self.source} {self.source_reference}".rstrip()
-        if self.source_url:
-            origin += f" ({self.source_url})"
-        details = [
-            f"{label}: {self.metadata[key]}"
-            for key, label in (("issue_type", "type"), ("status", "status"))
-            if self.metadata.get(key)
-        ]
-        if details:
-            origin += " · " + " · ".join(details)
-        lines += [origin, "", _READING_GUIDE, ""]
-
-        lines += ["## Description (original requirement)", ""]
-        lines.append(self.description.strip() or "(The issue has no description.)")
+        lines = [self.description.strip() or "(The issue has no description.)"]
 
         lines += ["", f"## Comments ({len(self.comments)}, oldest first)"]
         if not self.comments:

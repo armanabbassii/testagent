@@ -36,8 +36,10 @@ Batch (M6.3)
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import threading
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -108,6 +110,8 @@ BATCH_ROOT = DEFAULT_BATCH_ARTIFACT_ROOT
 
 _SECTION_KEY = "box_section"
 _SECTION_LIBRARY = "Library"
+_SECTION_TEST_LIBRARY = "Test Library"
+_SECTION_TEST_COLLECTION = "Test Collection"
 _SECTION_IMPORT = "Import from Batch"
 _SECTION_RUN = "Run tests"
 _IMPORT_RUN_KEY = "box_import_run"
@@ -225,6 +229,19 @@ def _short(fingerprint: str | None) -> str:
 
 
 # ── صفحه ────────────────────────────────────────────────────────────────────
+def render_test_library_page() -> None:
+    _render_test_library(as_page=True)
+
+
+def render_test_collection_page() -> None:
+    _render_test_collection(as_page=True)
+
+
+def render_runs_page() -> None:
+    st.title("Runs", icon=":material/play_circle:")
+    box_runs.render_runs(DB_PATH)
+
+
 def render() -> None:
     st.title("TestCase Box", icon=":material/inventory_2:")
     st.caption(
@@ -235,11 +252,30 @@ def render() -> None:
     )
     section = st.radio(
         "Section",
-        [_SECTION_LIBRARY, _SECTION_IMPORT, _SECTION_RUN, box_runs.SECTION_RUNS],
+        [
+            _SECTION_LIBRARY,
+            _SECTION_IMPORT,
+            _SECTION_RUN,
+            box_runs.SECTION_RUNS,
+        ],
         horizontal=True,
         label_visibility="collapsed",
         key=_SECTION_KEY,
     )
+    if section == _SECTION_LIBRARY:
+        if not DB_PATH.exists():
+            _render_empty_library()
+            return
+        try:
+            with BoxStore.open(DB_PATH) as store:
+                _render_library(store)
+        except (StorageError, sqlite3.Error) as exc:
+            st.error(
+                f"The TestCase Box library could not be opened ({type(exc).__name__}). "
+                "Nothing was changed.",
+                icon=":material/error:",
+            )
+        return
     if section == _SECTION_IMPORT:
         _render_import()
         return
@@ -249,18 +285,12 @@ def render() -> None:
     if section == box_runs.SECTION_RUNS:
         box_runs.render_runs(DB_PATH)
         return
-    if not DB_PATH.exists():
-        _render_empty_library()
+    if section == _SECTION_TEST_LIBRARY:
+        _render_test_library()
         return
-    try:
-        with BoxStore.open(DB_PATH) as store:
-            _render_library(store)
-    except (StorageError, sqlite3.Error) as exc:
-        st.error(
-            f"The TestCase Box library could not be opened ({type(exc).__name__}). "
-            "Nothing was changed.",
-            icon=":material/error:",
-        )
+    if section == _SECTION_TEST_COLLECTION:
+        _render_test_collection()
+        return
 
 
 def _render_empty_library() -> None:
@@ -272,7 +302,445 @@ def _render_empty_library() -> None:
     )
 
 
+
+# ── Test Library ──────────────────────────────────────────────────────────────
+def _render_test_library(*, as_page: bool = False) -> None:
+    if as_page:
+        st.title("Test Library", icon=":material/folder_open:")
+    else:
+        st.subheader("Test Library", anchor=False)
+    st.caption(
+        "Execution records from single-issue wizard runs (one record per run) and "
+        "Batch Testing executions. Records are stored in TestCase Box and are kept even "
+        "when Newman was not run."
+    )
+    if not DB_PATH.exists():
+        st.info("No TestCase Box database exists yet.", icon=":material/inventory_2:")
+        return
+    try:
+        with BoxStore.open(DB_PATH) as store:
+            records = store.list_test_library_records(limit=300)
+    except (StorageError, sqlite3.Error) as exc:
+        st.error(f"Could not load Test Library ({type(exc).__name__}).", icon=":material/error:")
+        return
+
+    source_filter = st.multiselect(
+        "Source",
+        ["SINGLE_ISSUE_WIZARD", "BATCH_EXECUTION"],
+        default=["SINGLE_ISSUE_WIZARD", "BATCH_EXECUTION"],
+        key="box_test_library_sources",
+    )
+    status_filter = st.text_input(
+        "Status contains", key="box_test_library_status", placeholder="PASS, FAIL, ERROR, COMPLETED..."
+    ).strip().upper()
+    filtered = [
+        r
+        for r in records
+        if r.source_kind in set(source_filter)
+        and (not status_filter or status_filter in str(r.status).upper())
+    ]
+    st.caption(f"Showing {len(filtered)} of {len(records)} records.")
+    if not filtered:
+        st.info("No Test Library records match.", icon=":material/filter_alt_off:")
+        return
+
+    rows = []
+    for r in filtered:
+        summary = r.summary if isinstance(r.summary, dict) else {}
+        step_info = summary.get("issue_key") or summary.get("last_step") or summary.get("step") or ""
+        attempt_or_seq = summary.get("attempt")
+        if attempt_or_seq is None:
+            steps = summary.get("steps")
+            if isinstance(steps, dict) and steps:
+                attempt_or_seq = len(steps)
+            else:
+                attempt_or_seq = summary.get("sequence", "")
+        rows.append(
+            {
+                "Updated": r.updated_at,
+                "Source": r.source_kind,
+                "Status": r.status,
+                "Title": r.title,
+                "Issue/Step": step_info,
+                "Batch/Run": summary.get("batch_id") or summary.get("workflow_run_id") or "",
+                "Attempt/Steps": attempt_or_seq,
+                "Has Postman": "Yes" if r.collection else "No",
+                "ID": r.id,
+            }
+        )
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True, key="box_test_library_table")
+
+    selected_id = st.selectbox(
+        "Record details",
+        options=[r.id for r in filtered],
+        format_func=lambda rid: next((f"#{r.id} {r.source_kind} {r.status} - {r.title}" for r in filtered if r.id == rid), str(rid)),
+        key="box_test_library_selected",
+    )
+    selected = next((r for r in filtered if r.id == selected_id), None)
+    if selected is None:
+        return
+    with st.container(border=True):
+        st.markdown(f"**#{selected.id} {selected.title}**")
+        st.caption(
+            f"{selected.source_kind} · {selected.status} · updated {selected.updated_at}"
+        )
+        action_cols = st.columns([1, 3])
+        with action_cols[0]:
+            if st.button(
+                "Add to Test Collection",
+                key=f"box_test_library_add_{selected.id}",
+            ):
+                try:
+                    with BoxStore.open(DB_PATH) as store:
+                        store.add_test_library_record_to_collection(selected.id)
+                    st.success("Copied to Test Collection.", icon=":material/library_add_check:")
+                except (StorageError, sqlite3.Error) as exc:
+                    st.error(
+                        f"Could not add to Test Collection ({type(exc).__name__}).",
+                        icon=":material/error:",
+                    )
+        st.json(selected.summary, expanded=False)
+        if selected.collection:
+            with st.expander("Postman output / collection", expanded=False):
+                st.json(selected.collection, expanded=False)
+        else:
+            st.caption("No Postman output captured for this record.")
+
+
 # ── کتابخانه ────────────────────────────────────────────────────────────────
+_TC_RUN_RESULTS_KEY = "_box_test_collection_newman_results"
+
+
+def _cleanup_test_collection_artifacts(record_id: int) -> None:
+    """Remove Newman/test-collection run artifacts generated for a record."""
+    import shutil
+
+    root = DB_PATH.parent / "test_collection_runs"
+    if not root.exists():
+        return
+    root_resolved = root.resolve()
+    for run_dir in root.iterdir():
+        if not run_dir.is_dir():
+            continue
+        item_dir = run_dir / f"item_{int(record_id)}"
+        try:
+            resolved = item_dir.resolve()
+        except OSError:
+            continue
+        if root_resolved not in resolved.parents:
+            continue
+        if item_dir.is_dir():
+            shutil.rmtree(item_dir, ignore_errors=True)
+        # remove empty run dir
+        try:
+            run_dir.rmdir()
+        except OSError:
+            pass
+
+
+def _run_test_collection_with_newman(records) -> list[dict]:
+    """Run all Test Collection records that have a Postman collection with Newman."""
+    from datetime import UTC, datetime
+
+    from src.test_execution.newman import NewmanExecutionEngine, NewmanRunRequest
+
+    engine: NewmanExecutionEngine | None = None
+    run_root = DB_PATH.parent / "test_collection_runs" / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    run_root.mkdir(parents=True, exist_ok=True)
+    results: list[dict] = []
+    for rec in records:
+        origin_label = "postman" if getattr(rec, "origin", "") == "POSTMAN" else "test library"
+        if not isinstance(rec.collection, dict):
+            results.append(
+                {
+                    "id": rec.id,
+                    "title": rec.title,
+                    "origin": origin_label,
+                    "status": "SKIPPED",
+                    "message": "No Postman collection attached to this record.",
+                    "result": None,
+                }
+            )
+            continue
+        item_dir = run_root / f"item_{rec.id}"
+        item_dir.mkdir(parents=True, exist_ok=True)
+        collection_path = item_dir / "collection.json"
+        collection_path.write_text(
+            json.dumps(rec.collection, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        try:
+            if engine is None:
+                engine = NewmanExecutionEngine()
+            request = NewmanRunRequest.for_dev(collection_path, item_dir / "newman")
+            result = engine.run(request)
+            results.append(
+                {
+                    "id": rec.id,
+                    "title": rec.title,
+                    "origin": origin_label,
+                    "status": result.status,
+                    "message": result.error_message or "",
+                    "result": result,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            results.append(
+                {
+                    "id": rec.id,
+                    "title": rec.title,
+                    "origin": origin_label,
+                    "status": "ERROR",
+                    "message": f"{type(exc).__name__}: {exc}",
+                    "result": None,
+                }
+            )
+    return results
+
+
+def _render_test_collection_newman_results(results: list[dict]) -> None:
+    st.markdown("**Newman run report**")
+    if not results:
+        st.info("No Test Collection items to run.")
+        return
+    rows = []
+    for item in results:
+        res = item.get("result")
+        stats = res.stats if res is not None else None
+        rows.append(
+            {
+                "ID": item["id"],
+                "Origin": item["origin"],
+                "Title": item["title"],
+                "Status": item["status"],
+                "Requests": getattr(stats, "requests_executed", "") if stats else "",
+                "Assertions": getattr(stats, "assertions_total", "") if stats else "",
+                "Failed assertions": getattr(stats, "assertions_failed", "") if stats else "",
+                "Message": item.get("message", ""),
+            }
+        )
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+    for item in results:
+        res = item.get("result")
+        label = f"#{item['id']} {item['origin']} - {item['title']} [{item['status']}]"
+        with st.expander(label, expanded=False):
+            if item.get("message"):
+                st.caption(item["message"])
+            if res is None:
+                continue
+            artifacts = res.artifacts
+            for attr, name, mime in (
+                ("html_report", "newman-report.html", "text/html"),
+                ("json_report", "newman-report.json", "application/json"),
+                ("stdout_log", "stdout.log", "text/plain"),
+                ("stderr_log", "stderr.log", "text/plain"),
+                ("result_json", "result.json", "application/json"),
+            ):
+                path_str = getattr(artifacts, attr, "")
+                if not path_str:
+                    continue
+                path = Path(path_str)
+                if not path.is_file():
+                    st.caption(f"{name}: file not available.")
+                    continue
+                try:
+                    data = path.read_bytes()
+                except OSError:
+                    st.caption(f"{name}: could not be read.")
+                    continue
+                st.download_button(
+                    f"Download {name}",
+                    data=data,
+                    file_name=f"test_collection_{item['id']}_{name}",
+                    mime=mime,
+                    key=f"box_tc_newman_dl_{item['id']}_{name}",
+                )
+            html_path = Path(getattr(artifacts, "html_report", "") or "")
+            if html_path.is_file():
+                try:
+                    html = html_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    html = ""
+                if html:
+                    st.components.v1.html(html, height=700, scrolling=True)
+
+
+def _render_test_collection(*, as_page: bool = False) -> None:
+    if as_page:
+        st.title("Test Collection", icon=":material/collections_bookmark:")
+    else:
+        st.subheader("Test Collection", anchor=False)
+    st.caption(
+        "Items copied from Test Library or imported from a Postman collection. "
+        "Copying keeps the original Test Library record."
+    )
+
+    with st.expander("Add Postman collection", expanded=False):
+        uploaded = st.file_uploader(
+            "Postman collection JSON",
+            type=["json"],
+            key="box_test_collection_postman_upload",
+        )
+        default_title = ""
+        if uploaded is not None:
+            default_title = Path(uploaded.name).stem
+        title = st.text_input(
+            "Title",
+            value=default_title,
+            key="box_test_collection_postman_title",
+        )
+        if st.button("Add to Test Collection", key="box_test_collection_add_postman"):
+            if uploaded is None:
+                st.error("Choose a Postman collection JSON file first.", icon=":material/error:")
+            else:
+                try:
+                    raw = uploaded.getvalue().decode("utf-8-sig")
+                    collection = json.loads(raw)
+                    if not isinstance(collection, dict):
+                        raise ValueError("Postman collection must be a JSON object.")
+                    resolved_title = title.strip() or Path(uploaded.name).stem or "Postman collection"
+                    with BoxStore.open(DB_PATH) as store:
+                        store.add_postman_collection_to_collection(
+                            title=resolved_title,
+                            collection=collection,
+                            summary={"filename": uploaded.name},
+                            source_ref=f"postman:{uploaded.name}:{resolved_title}",
+                        )
+                    st.success("Postman collection added to Test Collection.", icon=":material/library_add_check:")
+                    st.rerun()
+                except Exception as exc:  # noqa: BLE001
+                    st.error(
+                        f"Could not import Postman collection ({type(exc).__name__}): {exc}",
+                        icon=":material/error:",
+                    )
+
+    if not DB_PATH.exists():
+        st.info(
+            "No Test Collection items yet. Add records from Test Library or import a Postman collection.",
+            icon=":material/inventory_2:",
+        )
+        return
+
+    try:
+        with BoxStore.open(DB_PATH) as store:
+            records = store.list_test_collection_records(limit=300)
+    except (StorageError, sqlite3.Error) as exc:
+        st.error(
+            f"Could not load Test Collection ({type(exc).__name__}).",
+            icon=":material/error:",
+        )
+        return
+
+    if not records:
+        st.info(
+            "Test Collection is empty. Use 'Add to Test Collection' on a Test Library record, or import a Postman collection above.",
+            icon=":material/inventory_2:",
+        )
+        return
+
+    run_cols = st.columns([1, 3])
+    with run_cols[0]:
+        if st.button("Run all with Newman", key="box_test_collection_run_newman", type="primary"):
+            with st.spinner("Running Test Collection with Newman..."):
+                results = _run_test_collection_with_newman(records)
+            st.session_state[_TC_RUN_RESULTS_KEY] = results
+
+    results = st.session_state.get(_TC_RUN_RESULTS_KEY)
+    if isinstance(results, list) and results:
+        _render_test_collection_newman_results(results)
+        st.divider()
+
+    rows = []
+    for r in records:
+        summary = r.summary if isinstance(r.summary, dict) else {}
+        step_info = summary.get("issue_key") or summary.get("last_step") or summary.get("step") or ""
+        attempt_or_seq = summary.get("attempt")
+        if attempt_or_seq is None:
+            steps = summary.get("steps")
+            if isinstance(steps, dict) and steps:
+                attempt_or_seq = len(steps)
+            else:
+                attempt_or_seq = summary.get("sequence", "")
+        origin_label = "postman" if getattr(r, "origin", "") == "POSTMAN" else "test library"
+        rows.append(
+            {
+                "Updated": r.updated_at,
+                "Origin": origin_label,
+                "Source": r.source_kind,
+                "Status": r.status,
+                "Title": r.title,
+                "Issue/Step": step_info,
+                "Batch/Run": summary.get("batch_id") or summary.get("workflow_run_id") or "",
+                "Attempt/Steps": attempt_or_seq,
+                "Has Postman": "Yes" if r.collection else "No",
+                "Source Record": r.source_record_id if r.source_record_id is not None else "",
+                "ID": r.id,
+            }
+        )
+    st.dataframe(
+        pd.DataFrame(rows),
+        hide_index=True,
+        use_container_width=True,
+        key="box_test_collection_table",
+    )
+
+    selected_id = st.selectbox(
+        "Collection record details",
+        options=[r.id for r in records],
+        format_func=lambda rid: next(
+            (
+                f"#{r.id} {'postman' if getattr(r, 'origin', '') == 'POSTMAN' else 'test library'} {r.status} - {r.title}"
+                for r in records
+                if r.id == rid
+            ),
+            str(rid),
+        ),
+        key="box_test_collection_selected",
+    )
+    selected = next((r for r in records if r.id == selected_id), None)
+    if selected is None:
+        return
+    with st.container(border=True):
+        origin_label = "postman" if getattr(selected, "origin", "") == "POSTMAN" else "test library"
+        st.markdown(f"**#{selected.id} {selected.title}**")
+        src = f"source record #{selected.source_record_id}" if selected.source_record_id is not None else "imported postman collection"
+        st.caption(
+            f"{origin_label} ? {selected.source_kind} ? {selected.status} ? {src} ? updated {selected.updated_at}"
+        )
+        del_cols = st.columns([1, 4])
+        with del_cols[0]:
+            if st.button(
+                "Delete from Test Collection",
+                key=f"box_test_collection_delete_{selected.id}",
+                type="secondary",
+            ):
+                try:
+                    with BoxStore.open(DB_PATH) as store:
+                        deleted = store.delete_test_collection_record(selected.id)
+                    if deleted:
+                        _cleanup_test_collection_artifacts(selected.id)
+                        results = st.session_state.get(_TC_RUN_RESULTS_KEY)
+                        if isinstance(results, list):
+                            st.session_state[_TC_RUN_RESULTS_KEY] = [
+                                r for r in results if r.get("id") != selected.id
+                            ]
+                        st.success("Removed from Test Collection.", icon=":material/delete:")
+                        st.rerun()
+                    else:
+                        st.warning("Record was not found.", icon=":material/warning:")
+                except (StorageError, sqlite3.Error) as exc:
+                    st.error(
+                        f"Could not delete Test Collection record ({type(exc).__name__}).",
+                        icon=":material/error:",
+                    )
+        st.json(selected.summary, expanded=False)
+        if selected.collection:
+            with st.expander("Postman output / collection", expanded=False):
+                st.json(selected.collection, expanded=False)
+        else:
+            st.caption("No Postman output captured for this record.")
+
 def _render_library(store: BoxStore) -> None:
     rows = library_rows(store)
     if not rows:
@@ -1227,4 +1695,4 @@ def main() -> None:
     render()
 
 
-__all__ = ["BATCH_ROOT", "DB_PATH", "library_table", "preview_table", "render", "report_table"]
+__all__ = ["BATCH_ROOT", "DB_PATH", "library_table", "preview_table", "render", "render_runs_page", "render_test_collection_page", "render_test_library_page", "report_table"]

@@ -93,7 +93,6 @@ def _postman_attachment() -> str:
         ],
     }
     return (
-        "# Task PRJ-1: Create voucher\n\n## Description (original requirement)\n\n"
         "Admin can create a voucher.\n\n## Attachments (1 processed, 0 not processed)\n\n"
         "### Attachment: voucher.postman_collection.json (application/json, 512 bytes)\n\n"
         + fence_block(json.dumps(collection, indent=2), "json")

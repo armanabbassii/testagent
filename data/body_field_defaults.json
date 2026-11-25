@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "enabled": true,
+      "field": "providerId",
+      "value": 33136,
+      "apply_to": ["positive"]
+    },
+    {
+      "enabled": true,
+      "field": "webServices",
+      "value": [
+        { "id": 393453, "version": 2 },
+        { "id": 391282, "version": 2 }
+      ],
+      "apply_to": ["positive"]
+    }
+  ]
+}

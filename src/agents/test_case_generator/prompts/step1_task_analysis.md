@@ -636,7 +636,7 @@ The task description may be an issue imported from a task-management system
 (for example Jira). Such a description starts with "# Task <KEY>: <title>" and
 has labelled sections that tell you where each piece of information came from:
 
-- "## Description (original requirement)" is the primary source of requirements.
+- The task description is the primary source of requirements.
 - "## Comments" is later discussion, oldest first, each with its author and
   date. Read them in chronological order. A comment changes the requirements
   only when it explicitly completes, corrects, restricts or replaces them;

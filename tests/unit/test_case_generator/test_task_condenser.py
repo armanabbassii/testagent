@@ -12,9 +12,6 @@ from src.task_sources.sources import SOURCE_ATTACHMENT, SOURCE_COMMENT
 def _structured_task(lines: str) -> str:
     return (
         "# Task BIG: voucher report\n"
-        "Source: jira PODIUM-1\n"
-        "How to read this task: the Description is the original requirement.\n"
-        "\n"
         "## Description (original requirement)\n"
         + lines
         + "\n## Comments (1, oldest first)\n\n"

@@ -70,7 +70,7 @@ def interrupt_running(
     interrupted = []
     for execution in store.executions(batch_id):
         if execution.status == EXEC_RUNNING:
-            store.finish_execution(
+            finished = store.finish_execution(
                 execution.id,
                 EXEC_INTERRUPTED,
                 owner_token=owner_token,
@@ -79,6 +79,12 @@ def interrupt_running(
                 error_kind=error_kind,
                 error_message=message,
             )
+            try:
+                from src.testcase_box.test_library import record_batch_execution
+
+                record_batch_execution(finished)
+            except Exception:  # noqa: BLE001
+                pass
             interrupted.append(execution.id)
     return interrupted
 
@@ -88,9 +94,15 @@ def cancel_queued(store: BatchStore, batch_id: str, *, owner_token: str | None) 
     cancelled = []
     for execution in store.executions(batch_id):
         if execution.status == EXEC_QUEUED:
-            store.finish_execution(
+            finished = store.finish_execution(
                 execution.id, EXEC_CANCELLED, owner_token=owner_token, phase=execution.phase
             )
+            try:
+                from src.testcase_box.test_library import record_batch_execution
+
+                record_batch_execution(finished)
+            except Exception:  # noqa: BLE001
+                pass
             cancelled.append(execution.id)
     return cancelled
 

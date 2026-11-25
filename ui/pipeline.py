@@ -558,6 +558,66 @@ def _invoke(
     return run_final_review(*upstream)
 
 
+
+def _wizard_collection(state: WorkflowState) -> dict | None:
+    result = state.results.get(4)
+    if isinstance(result, dict):
+        collection = result.get("collection")
+    else:
+        collection = getattr(result, "collection", None)
+    if isinstance(collection, dict):
+        return collection
+    return None
+
+
+def _wizard_run_status(state: WorkflowState, step: int, outcome: StepOutcome) -> str:
+    if outcome.status == STEP_COMPLETED and step >= STEP_COUNT:
+        return STEP_COMPLETED
+    if outcome.status in {STEP_FAILED, STEP_BLOCKED}:
+        return outcome.status
+    if bool(getattr(state, "run_in_progress", False)):
+        return STEP_RUNNING
+    return outcome.status
+
+
+def _record_wizard_library(state: WorkflowState, step: int, outcome: StepOutcome) -> None:
+    try:
+        from src.testcase_box.test_library import record_wizard_run
+
+        run_id = str(getattr(state, "library_run_id", "") or "").strip()
+        if not run_id:
+            return
+        task = state.input_value(INPUT_TASK_DESCRIPTION).strip()
+        title = task[:120] if task else f"Wizard run {run_id[:8]}"
+        collection = _wizard_collection(state)
+        steps = dict(getattr(state, "library_step_statuses", {}) or {})
+        steps[str(int(step))] = {
+            "status": outcome.status,
+            "error": outcome.error,
+            "recorded": bool(outcome.recorded),
+        }
+        state.library_step_statuses = steps
+        summary = {
+            "workflow_run_id": run_id,
+            "task_description": task[:500],
+            "collection_name": state.input_value(INPUT_COLLECTION_NAME).strip(),
+            "last_step": int(step),
+            "last_status": outcome.status,
+            "error": outcome.error,
+            "run_in_progress": bool(getattr(state, "run_in_progress", False)),
+            "has_postman_collection": collection is not None,
+            "steps": steps,
+        }
+        record_wizard_run(
+            run_id=run_id,
+            status=_wizard_run_status(state, step, outcome),
+            title=title,
+            summary=summary,
+            collection=collection,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
 def execute_step(
     step: int, state: WorkflowState, *, plan: SourceSelection | None = None
 ) -> StepOutcome:
@@ -601,7 +661,9 @@ def execute_step(
             postman_evidence = plan.postman
             if plan.error:
                 state.record_error(2, plan.error)
-                return StepOutcome(2, STEP_FAILED, plan.error)
+                outcome = StepOutcome(2, STEP_FAILED, plan.error)
+                _record_wizard_library(state, 2, outcome)
+                return outcome
             # مسیرهای خوانده‌شده و اثرانگشتشان هم ثبت می‌شوند تا «منابعِ Swagger»
             # معنای همیشگی‌اش را نگه دارد و کهنه‌شدن درست گزارش شود.
             state.set_input(
@@ -615,14 +677,20 @@ def execute_step(
         error = unusable_reason(step, result)
     if error:
         state.record_error(step, error)
-        return StepOutcome(step, STEP_FAILED, error)
+        outcome = StepOutcome(step, STEP_FAILED, error)
+        _record_wizard_library(state, step, outcome)
+        return outcome
 
     state.record_result(step, result)
     blocked = blocked_reason(step, result)
     if blocked:
         state.mark_blocked(step)
-        return StepOutcome(step, STEP_BLOCKED, blocked)
-    return StepOutcome(step, STEP_COMPLETED)
+        outcome = StepOutcome(step, STEP_BLOCKED, blocked)
+        _record_wizard_library(state, step, outcome)
+        return outcome
+    outcome = StepOutcome(step, STEP_COMPLETED)
+    _record_wizard_library(state, step, outcome)
+    return outcome
 
 
 # ── Run All ─────────────────────────────────────────────────────────────────

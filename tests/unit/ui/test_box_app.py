@@ -107,7 +107,7 @@ def _keys(app: AppTest) -> set[str]:
 
 
 class TestNavigation:
-    def test_box_is_the_third_page_and_the_wizard_stays_default(self):
+    def test_main_pages_include_test_library_collection_and_runs(self):
         tree = ast.parse((_REPO_ROOT / "ui" / "app.py").read_text(encoding="utf-8"))
         pages = [
             node
@@ -123,10 +123,18 @@ class TestNavigation:
         assert [page["title"] for page in described] == [
             "Single issue",
             "Batch testing",
-            "TestCase Box",
+            "Test Library",
+            "Test Collection",
+            "Runs",
         ]
-        assert described[2]["url_path"] == "testcase-box"
-        assert [page.get("default", False) for page in described] == [True, False, False]
+        assert [page["url_path"] for page in described] == [
+            "single-issue",
+            "batch-testing",
+            "test-library",
+            "test-collection",
+            "runs",
+        ]
+        assert [page.get("default", False) for page in described] == [True, False, False, False, False]
 
     def test_the_app_still_opens_on_the_wizard(self):
         app = AppTest.from_file(str(_REPO_ROOT / "ui" / "app.py"), default_timeout=120).run()

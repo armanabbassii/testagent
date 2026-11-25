@@ -415,9 +415,9 @@ class TestDataDependencies:
         collection = _generate()["collection"]
         _, item = _find(collection, "TC-001")
         script = _script(item)
-        assert 'pm.collectionVariables.unset("voucherId");' in script
+        assert 'pm.environment.unset("voucherId");' in script
         assert "const value = response.id;" in script
-        assert 'pm.collectionVariables.set("voucherId", value);' in script
+        assert 'pm.environment.set("voucherId", value);' in script
 
     def test_a_header_source_is_read_from_the_response_headers(self):
         step3 = _step3_result()

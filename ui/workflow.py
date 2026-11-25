@@ -35,6 +35,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
+from uuid import uuid4
 
 from src.token_usage import TokenUsage, collect_usage
 
@@ -245,6 +246,10 @@ class WorkflowState:
     # برای نمایشِ وضعیتِ استخراج و تشخیصِ issueِ کهنه — متنِ خودش در
     # INPUT_TASK_DESCRIPTION است، نه این‌جا.
     task_import: Any = None
+    # Test Library identity for this wizard session.
+    library_run_id: str = field(default_factory=lambda: uuid4().hex)
+    library_seq: int = 0
+    library_step_statuses: dict[str, dict[str, object]] = field(default_factory=dict)
 
     # ── پرسش‌های پایه ────────────────────────────────────────────────────────
     def result(self, step: int) -> Any:
@@ -565,6 +570,9 @@ class WorkflowState:
         self.last_run = None
         self.swagger_selection = None
         self.task_import = None
+        self.library_run_id = uuid4().hex
+        self.library_seq = 0
+        self.library_step_statuses = {}
 
     def _invalidate_after(self, step: int) -> list[int]:
         """نتایج/تأییدهای بعد از step را کهنه می‌کند — بدونِ پاک‌کردنِ آن‌ها."""

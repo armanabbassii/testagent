@@ -135,17 +135,17 @@ def v3_database(tmp_path):
 
 def test_the_v4_migration_is_frozen():
     assert hashlib.sha256(json.dumps(MIGRATIONS[3]).encode()).hexdigest() == _V4_SHA256
-    assert LATEST_VERSION == 4
+    assert LATEST_VERSION == 7
 
 
-def test_a_fresh_database_initializes_directly_to_v4(tmp_path):
+def test_a_fresh_database_initializes_directly_to_latest(tmp_path):
     with BoxStore.open(tmp_path / "box.sqlite3") as store:
-        assert store.schema_version == 4
+        assert store.schema_version == 7
         connection = store._db
         assert set(_V4_COLUMNS) <= set(_columns(connection))
         assert _V4_OBJECTS <= set(_objects(connection))
         versions = [row[0] for row in connection.execute("SELECT version FROM schema_migrations")]
-        assert versions == [1, 2, 3, 4]
+        assert versions == [1, 2, 3, 4, 5, 6, 7]
 
 
 def test_v3_data_ids_relationships_and_provenance_survive(v3_database):
@@ -154,7 +154,7 @@ def test_v3_data_ids_relationships_and_provenance_survive(v3_database):
     sources_before = store.find_sources(m.SOURCE_BATCH, "PODIUM-1/attempt_1/TC-001")
     pinned_before = store.pinned_versions(ids["queued"])
 
-    assert db.migrate(connection) == 4
+    assert db.migrate(connection) == 7
 
     assert _snapshot(connection) == before  # هیچ ردیف، شناسه یا رابطه‌ای عوض نشد
     objects_after = _objects(connection)
@@ -219,14 +219,14 @@ def test_a_v3_database_that_violates_v4_rules_is_not_repaired(v3_database):
     assert _snapshot(connection) == before  # هیچ «تعمیرِ» بی‌صدایی
 
 
-def test_reopening_a_v4_database_does_not_rerun_the_migration(v3_database):
+def test_reopening_a_migrated_database_does_not_rerun_the_migration(v3_database):
     path, connection, _, _ = v3_database
     db.migrate(connection)
     applied = connection.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall()
     objects = _objects(connection)
     for _ in range(2):
         with BoxStore.open(path) as reopened:
-            assert reopened.schema_version == 4
+            assert reopened.schema_version == 7
     assert connection.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall() == (
         applied
     )

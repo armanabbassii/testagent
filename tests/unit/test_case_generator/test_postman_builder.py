@@ -246,7 +246,7 @@ class TestScripts:
         )
         script = _script(_item(collection))
         assert "let jsonData;" in script
-        assert 'pm.collectionVariables.set("voucherId", jsonData.id);' in script
+        assert 'pm.environment.set("voucherId", jsonData.id);' in script
 
     def test_a_global_scope_save_uses_pm_globals(self):
         collection = _build(
@@ -282,7 +282,7 @@ class TestScripts:
         )
         script = _script(_item(collection))
         assert (
-            'pm.collectionVariables.set("traceId", '
+            'pm.environment.set("traceId", '
             'pm.response.headers.get("X-Trace-Id"));' in script
         )
         # نیازی به parse کردنِ بدنه نیست

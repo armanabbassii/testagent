@@ -57,6 +57,14 @@ APPROVAL_STATUSES = (APPROVAL_APPROVED, APPROVAL_REJECTED, APPROVAL_REVOKED)
 SCRIPTS_NOT_REQUIRED = "NOT_REQUIRED"
 SCRIPTS_PENDING = "PENDING"
 
+# ── test library ─────────────────────────────────────────────────────────────
+TEST_LIBRARY_SOURCE_SINGLE_ISSUE = "SINGLE_ISSUE_WIZARD"
+TEST_LIBRARY_SOURCE_BATCH = "BATCH_EXECUTION"
+TEST_LIBRARY_SOURCES = (
+    TEST_LIBRARY_SOURCE_SINGLE_ISSUE,
+    TEST_LIBRARY_SOURCE_BATCH,
+)
+
 # ── run ──────────────────────────────────────────────────────────────────────
 RUN_QUEUED = "QUEUED"
 RUN_RUNNING = "RUNNING"
@@ -574,3 +582,46 @@ class RunOwnership:
     heartbeat_at: str | None
     lease_generation: int
     requested_action: str
+
+
+@dataclass(frozen=True)
+class TestLibraryRecord:
+    """یک رکورد در Test Library (اجرای wizard تک‌issue یا اجرای Batch).
+
+    source_kind+source_ref یکتا هستند (idempotent upsert). summary_json متادیتای
+    نمایشی/فیلتر را نگه می‌دارد؛ collection_json خروجی Postman در صورت وجود.
+    """
+
+    id: int
+    source_kind: str
+    source_ref: str
+    title: str
+    status: str
+    summary: dict[str, Any]
+    collection: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+
+TEST_COLLECTION_ORIGIN_TEST_LIBRARY = "TEST_LIBRARY"
+TEST_COLLECTION_ORIGIN_POSTMAN = "POSTMAN"
+TEST_COLLECTION_ORIGINS = (
+    TEST_COLLECTION_ORIGIN_TEST_LIBRARY,
+    TEST_COLLECTION_ORIGIN_POSTMAN,
+)
+
+
+@dataclass(frozen=True)
+class TestCollectionRecord:
+    """?? ???? ?? ??? Test Collection (??? ?? Test Library ?? import Postman)."""
+
+    id: int
+    origin: str
+    source_record_id: int | None
+    source_kind: str
+    source_ref: str
+    title: str
+    status: str
+    summary: dict[str, Any]
+    collection: dict[str, Any] | None
+    created_at: str
+    updated_at: str

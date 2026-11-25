@@ -434,11 +434,13 @@ def single_issue_page() -> None:
 
 
 def main() -> None:
+    _logo = str(Path(__file__).resolve().parent / "assets" / "logo.svg")
     st.set_page_config(
         page_title="Test case generator",
-        page_icon=":material/route:",
+        page_icon=_logo,
         layout="wide",
     )
+    st.logo(_logo, icon_image=_logo)
     # سه بخشِ جدا: ویزاردِ تک‌issue (پیش‌فرض)، Batch Testing (ui/batch_app.py) و
     # کتابخانه‌ی TestCase Box (ui/box_app.py) — هیچ‌کدام وضعیتِ دیگری را نمی‌خواند
     page = st.navigation(
@@ -457,10 +459,22 @@ def main() -> None:
                 url_path="batch-testing",
             ),
             st.Page(
-                box_app.render,
-                title="TestCase Box",
-                icon=":material/inventory_2:",
-                url_path="testcase-box",
+                box_app.render_test_library_page,
+                title="Test Library",
+                icon=":material/folder_open:",
+                url_path="test-library",
+            ),
+            st.Page(
+                box_app.render_test_collection_page,
+                title="Test Collection",
+                icon=":material/collections_bookmark:",
+                url_path="test-collection",
+            ),
+            st.Page(
+                box_app.render_runs_page,
+                title="Runs",
+                icon=":material/play_circle:",
+                url_path="runs",
             ),
         ]
     )

@@ -62,6 +62,7 @@ from src.testcase_box.models import (
     SCRIPTS_NOT_REQUIRED,
     SCRIPTS_PENDING,
     SOURCE_BATCH,
+    TEST_LIBRARY_SOURCES,
     UNIT_FINAL,
     UNIT_QUEUED,
     UNIT_RUNNING,
@@ -80,6 +81,8 @@ from src.testcase_box.models import (
     RunLease,
     RunOwnership,
     RunUnit,
+    TestCollectionRecord,
+    TestLibraryRecord,
     InvalidTransitionError,
     ScriptApproval,
     check_import_transition,
@@ -236,6 +239,40 @@ def _run_case(row: sqlite3.Row) -> RunCase:
         execution_order=row["execution_order"],
         status=row["status"],
         result_metadata=_load(row["result_metadata_json"]),
+    )
+
+
+def _test_library_record(row: sqlite3.Row) -> TestLibraryRecord:
+    return TestLibraryRecord(
+        id=row["id"],
+        source_kind=row["source_kind"],
+        source_ref=row["source_ref"],
+        title=row["title"],
+        status=row["status"],
+        summary=_load(row["summary_json"]),
+        collection=(
+            None if row["collection_json"] is None else _load(row["collection_json"])
+        ),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _test_collection_record(row: sqlite3.Row) -> TestCollectionRecord:
+    return TestCollectionRecord(
+        id=row["id"],
+        origin=row["origin"],
+        source_record_id=row["source_record_id"],
+        source_kind=row["source_kind"],
+        source_ref=row["source_ref"],
+        title=row["title"],
+        status=row["status"],
+        summary=_load(row["summary_json"]),
+        collection=(
+            None if row["collection_json"] is None else _load(row["collection_json"])
+        ),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
     )
 
 
@@ -1346,3 +1383,210 @@ class BoxStore:
                     f"Run {run_id} is no longer stale or has a different owner; nothing changed."
                 )
         return RunLease(run_id, expected_generation + 1, token)
+
+    # ── test library ─────────────────────────────────────────────────────────
+    def upsert_test_library_record(
+        self,
+        *,
+        source_kind: str,
+        source_ref: str,
+        title: str,
+        status: str,
+        summary: dict[str, Any] | None = None,
+        collection: dict[str, Any] | None = None,
+    ) -> TestLibraryRecord:
+        """ثبت/به‌روزرسانی رکورد Test Library؛ یکتا روی (source_kind, source_ref)."""
+        if source_kind not in TEST_LIBRARY_SOURCES:
+            raise ValueError(f"Unknown test library source kind: {source_kind!r}.")
+        source_ref = " ".join(str(source_ref).split())
+        if not source_ref:
+            raise ValueError("Test library source_ref cannot be empty.")
+        title = " ".join(str(title).split())
+        validate_title(title)
+        status = " ".join(str(status).split())
+        if not status:
+            raise ValueError("Test library status cannot be empty.")
+        summary_payload = {} if summary is None else dict(summary)
+        validate_json("test library summary", summary_payload)
+        if collection is not None:
+            validate_json("test library collection", collection)
+        stamp = now()
+        with self.transaction():
+            row = self._db.execute(
+                "SELECT id, created_at FROM box_test_library_records "
+                "WHERE source_kind = ? AND source_ref = ?",
+                (source_kind, source_ref),
+            ).fetchone()
+            if row is None:
+                record_id = self._write(
+                    "INSERT INTO box_test_library_records "
+                    "(source_kind, source_ref, title, status, summary_json, collection_json, "
+                    "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        source_kind,
+                        source_ref,
+                        title,
+                        status,
+                        to_json(summary_payload),
+                        None if collection is None else to_json(collection),
+                        stamp,
+                        stamp,
+                    ),
+                ).lastrowid
+            else:
+                record_id = int(row["id"])
+                self._write(
+                    "UPDATE box_test_library_records SET title = ?, status = ?, "
+                    "summary_json = ?, collection_json = ?, updated_at = ? WHERE id = ?",
+                    (
+                        title,
+                        status,
+                        to_json(summary_payload),
+                        None if collection is None else to_json(collection),
+                        stamp,
+                        record_id,
+                    ),
+                )
+        return self.get_test_library_record(int(record_id))
+
+    def get_test_library_record(self, record_id: int) -> TestLibraryRecord:
+        return _test_library_record(
+            self._one(
+                "SELECT * FROM box_test_library_records WHERE id = ?",
+                (record_id,),
+                f"Test library record {record_id}",
+            )
+        )
+
+    def list_test_library_records(
+        self,
+        *,
+        source_kind: str | None = None,
+        limit: int = 200,
+    ) -> list[TestLibraryRecord]:
+        if source_kind is not None and source_kind not in TEST_LIBRARY_SOURCES:
+            raise ValueError(f"Unknown test library source kind: {source_kind!r}.")
+        limit = max(1, min(int(limit), 1000))
+        sql = "SELECT * FROM box_test_library_records"
+        params: tuple[Any, ...] = ()
+        if source_kind is not None:
+            sql += " WHERE source_kind = ?"
+            params += (source_kind,)
+        sql += " ORDER BY updated_at DESC, id DESC LIMIT ?"
+        params += (limit,)
+        rows = self._db.execute(sql, params).fetchall()
+        return [_test_library_record(row) for row in rows]
+
+    def add_test_library_record_to_collection(self, record_id: int) -> TestCollectionRecord:
+        """??? ?? ????? Test Library ?? Test Collection (idempotent)."""
+        source = self.get_test_library_record(record_id)
+        stamp = now()
+        with self.transaction():
+            row = self._db.execute(
+                "SELECT id FROM box_test_collection_records WHERE source_record_id = ?",
+                (source.id,),
+            ).fetchone()
+            if row is None:
+                coll_id = self._write(
+                    "INSERT INTO box_test_collection_records "
+                    "(origin, source_record_id, source_kind, source_ref, title, status, summary_json, collection_json, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        "TEST_LIBRARY",
+                        source.id,
+                        source.source_kind,
+                        source.source_ref,
+                        source.title,
+                        source.status,
+                        to_json(source.summary),
+                        None if source.collection is None else to_json(source.collection),
+                        stamp,
+                        stamp,
+                    ),
+                ).lastrowid
+            else:
+                coll_id = int(row["id"])
+                self._write(
+                    "UPDATE box_test_collection_records SET origin = ?, source_kind = ?, source_ref = ?, title = ?, status = ?, "
+                    "summary_json = ?, collection_json = ?, updated_at = ? WHERE id = ?",
+                    (
+                        "TEST_LIBRARY",
+                        source.source_kind,
+                        source.source_ref,
+                        source.title,
+                        source.status,
+                        to_json(source.summary),
+                        None if source.collection is None else to_json(source.collection),
+                        stamp,
+                        coll_id,
+                    ),
+                )
+        return self.get_test_collection_record(int(coll_id))
+
+    def get_test_collection_record(self, record_id: int) -> TestCollectionRecord:
+        return _test_collection_record(
+            self._one(
+                "SELECT * FROM box_test_collection_records WHERE id = ?",
+                (record_id,),
+                f"Test collection record {record_id}",
+            )
+        )
+
+    def list_test_collection_records(self, *, limit: int = 200) -> list[TestCollectionRecord]:
+        limit = max(1, min(int(limit), 1000))
+        rows = self._db.execute(
+            "SELECT * FROM box_test_collection_records ORDER BY updated_at DESC, id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [_test_collection_record(row) for row in rows]
+
+    def add_postman_collection_to_collection(
+        self,
+        *,
+        title: str,
+        collection: dict[str, Any],
+        summary: dict[str, Any] | None = None,
+        source_ref: str | None = None,
+    ) -> TestCollectionRecord:
+        """?????? ?? Postman collection ?? Test Collection."""
+        if not isinstance(collection, dict):
+            raise ValueError("Postman collection must be a JSON object.")
+        title = " ".join(str(title).split())
+        validate_title(title)
+        source_ref = " ".join(str(source_ref or f"postman:{title}").split())
+        if not source_ref:
+            source_ref = f"postman:{now()}"
+        payload = dict(summary or {})
+        payload.setdefault("imported_from", "postman_collection")
+        validate_json("test collection summary", payload)
+        validate_json("test collection collection", collection)
+        stamp = now()
+        with self.transaction():
+            coll_id = self._write(
+                "INSERT INTO box_test_collection_records "
+                "(origin, source_record_id, source_kind, source_ref, title, status, summary_json, collection_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "POSTMAN",
+                    None,
+                    "POSTMAN_COLLECTION",
+                    source_ref,
+                    title,
+                    "IMPORTED",
+                    to_json(payload),
+                    to_json(collection),
+                    stamp,
+                    stamp,
+                ),
+            ).lastrowid
+        return self.get_test_collection_record(int(coll_id))
+
+    def delete_test_collection_record(self, record_id: int) -> bool:
+        """??? ?? ????? Test Collection. True ??? ??? ??."""
+        with self.transaction():
+            cur = self._write(
+                "DELETE FROM box_test_collection_records WHERE id = ?",
+                (int(record_id),),
+            )
+        return cur.rowcount > 0
+

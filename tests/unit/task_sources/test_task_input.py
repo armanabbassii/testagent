@@ -99,13 +99,11 @@ class TestTaskDescription:
     def test_sections_appear_in_order_with_their_origin(self):
         text = _task().to_task_description()
 
+        assert text.startswith("Two new endpoints.")
         positions = [
             text.index(heading)
             for heading in (
-                "# Task DEMO-7: Add voucher types",
-                "Source: jira DEMO-7 (https://jira.test/browse/DEMO-7) · type: Story · status: Open",
-                "How to read this task",
-                "## Description (original requirement)",
+                "Two new endpoints.",
                 "## Comments (2, oldest first)",
                 "### Comment 1 — Dev One, 2026-01-01 10:00 +03:30",
                 "### Comment 2 — Lead, 2026-01-02 09:00 +03:30",
@@ -115,6 +113,9 @@ class TestTaskDescription:
             )
         ]
         assert positions == sorted(positions)
+        assert "How to read this task" not in text
+        assert "## Description (original requirement)" not in text
+        assert "# Task DEMO-7" not in text
 
     def test_attachment_content_is_fenced_with_its_language(self):
         assert '~~~~json\n{"a": 1}\n~~~~' in _task().to_task_description()

@@ -19,7 +19,7 @@ baseRadius = "8px"
 buttonRadius = "8px"
 linkUnderline = false
 
-font = "'Inter':https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap"
+font = "Calibri, 'Segoe UI', sans-serif"
 codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap"
 codeFontSize = "0.8125rem"
 codeTextColor = "#E4E4E7"

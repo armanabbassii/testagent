@@ -1130,7 +1130,7 @@ class TestI_BackwardCompatibility:
         ]
         collection = Step4PostmanGenerator().generate(step1, step2, step3)["collection"]
         producer = "\n".join(_script(_item(collection, "TC-001"), "test"))
-        assert 'pm.collectionVariables.set("createdVoucherId", value);' in producer
+        assert 'pm.environment.set("createdVoucherId", value);' in producer
         assert "pm.globals" not in producer
         assert _item(collection, "TC-003")["request"]["url"]["raw"].endswith(
             "/admin/voucher/{{createdVoucherId}}"

@@ -49,6 +49,7 @@ from src.testcase_box.models import (
     RUN_RUNNING,
     RUN_STATUSES,
     RUN_TRANSITIONS,
+    TEST_LIBRARY_SOURCES,
     UNIT_FINAL,
     UNIT_INITIAL,
     UNIT_STATUSES,
@@ -463,6 +464,96 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             BEGIN SELECT RAISE(ABORT, 'integrity: a new run owner needs a new lease generation');
             END
             """,
+        ],
+    ),
+    (
+        5,
+        "test library records",
+        [
+            f"""
+            CREATE TABLE box_test_library_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_kind TEXT NOT NULL CHECK (source_kind IN {_in(TEST_LIBRARY_SOURCES)}),
+                source_ref TEXT NOT NULL CHECK (length(trim(source_ref)) > 0),
+                title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+                status TEXT NOT NULL CHECK (length(trim(status)) > 0),
+                summary_json TEXT NOT NULL CHECK {_json_check("summary_json", "object")},
+                collection_json TEXT CHECK (
+                    collection_json IS NULL OR {_json_check("collection_json", "object")}
+                ),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (source_kind, source_ref)
+            )
+            """,
+            "CREATE INDEX ix_box_test_library_records_kind_updated "
+            "ON box_test_library_records (source_kind, updated_at DESC)",
+            "CREATE INDEX ix_box_test_library_records_status_updated "
+            "ON box_test_library_records (status, updated_at DESC)",
+        ],
+    ),
+    (
+        6,
+        "test collection records",
+        [
+            f"""
+            CREATE TABLE box_test_collection_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_record_id INTEGER NOT NULL,
+                source_kind TEXT NOT NULL CHECK (length(trim(source_kind)) > 0),
+                source_ref TEXT NOT NULL CHECK (length(trim(source_ref)) > 0),
+                title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+                status TEXT NOT NULL CHECK (length(trim(status)) > 0),
+                summary_json TEXT NOT NULL CHECK {_json_check("summary_json", "object")},
+                collection_json TEXT CHECK (
+                    collection_json IS NULL OR {_json_check("collection_json", "object")}
+                ),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (source_record_id)
+            )
+            """,
+            "CREATE INDEX ix_box_test_collection_records_updated "
+            "ON box_test_collection_records (updated_at DESC)",
+        ],
+    ),
+    (
+        7,
+        "test collection origin and postman imports",
+        [
+            """
+            CREATE TABLE box_test_collection_records_v7 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                origin TEXT NOT NULL DEFAULT 'TEST_LIBRARY'
+                    CHECK (origin IN ('TEST_LIBRARY', 'POSTMAN')),
+                source_record_id INTEGER,
+                source_kind TEXT NOT NULL CHECK (length(trim(source_kind)) > 0),
+                source_ref TEXT NOT NULL CHECK (length(trim(source_ref)) > 0),
+                title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+                status TEXT NOT NULL CHECK (length(trim(status)) > 0),
+                summary_json TEXT NOT NULL CHECK (json_valid(summary_json) AND json_type(summary_json) = 'object'),
+                collection_json TEXT CHECK (
+                    collection_json IS NULL OR (json_valid(collection_json) AND json_type(collection_json) = 'object')
+                ),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            INSERT INTO box_test_collection_records_v7
+                (id, origin, source_record_id, source_kind, source_ref, title, status, summary_json, collection_json, created_at, updated_at)
+            SELECT
+                id, 'TEST_LIBRARY', source_record_id, source_kind, source_ref, title, status, summary_json, collection_json, created_at, updated_at
+            FROM box_test_collection_records
+            """,
+            "DROP TABLE box_test_collection_records",
+            "ALTER TABLE box_test_collection_records_v7 RENAME TO box_test_collection_records",
+            "CREATE UNIQUE INDEX ux_box_test_collection_records_source_record "
+            "ON box_test_collection_records (source_record_id) WHERE source_record_id IS NOT NULL",
+            "CREATE INDEX ix_box_test_collection_records_updated "
+            "ON box_test_collection_records (updated_at DESC)",
+            "CREATE INDEX ix_box_test_collection_records_origin_updated "
+            "ON box_test_collection_records (origin, updated_at DESC)",
         ],
     ),
 ]

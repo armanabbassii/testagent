@@ -229,8 +229,16 @@ def split_task_chunks(text: str, chunk_chars: int = CONDENSE_CHUNK_CHARS) -> lis
             continue
         if not sections:
             if structured:
-                continue
-            _new_section(sections, MANUAL_DESCRIPTION_LABEL, SOURCE_DESCRIPTION)
+                stripped_lower = stripped.lower()
+                if (
+                    stripped.startswith("# Task ")
+                    or stripped_lower.startswith("source: ")
+                    or stripped_lower.startswith("how to read this task:")
+                ):
+                    continue
+                _new_section(sections, "Description", SOURCE_DESCRIPTION)
+            else:
+                _new_section(sections, MANUAL_DESCRIPTION_LABEL, SOURCE_DESCRIPTION)
         sections[-1][2].append(line)
 
     chunks: list[TaskChunk] = []
