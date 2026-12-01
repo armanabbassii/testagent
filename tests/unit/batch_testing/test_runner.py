@@ -246,6 +246,66 @@ def _runner(db: Path, script: Script, **kwargs: Any) -> BatchRunner:
     )
 
 
+@pytest.mark.parametrize("jira_fails", [False, True])
+def test_jira_hook_runs_after_persist_without_changing_test_verdict(
+    store, db, tmp_path, jira_fails
+):
+    batch_id = _batch(store, tmp_path, keys=("DEMO-1",))
+    seen = []
+
+    def outcome(request, directory):
+        return _outcome(
+            m.EXEC_PASS, directory, newman_result_path=str(directory / "result.json")
+        )
+
+    def publisher(batch, execution, fence):
+        fence()
+        assert store.get_execution(execution.id).status == m.EXEC_PASS
+        seen.append((batch.id, execution.issue_key))
+        if jira_fails:
+            raise RuntimeError("Jira unavailable")
+
+    script = Script(outcomes={"DEMO-1": [outcome]})
+    result = _runner(db, script, jira_publisher=publisher).start(batch_id)
+    assert seen == [(batch_id, "DEMO-1")]
+    assert result.batch_status == m.BATCH_COMPLETED
+    assert store.executions(batch_id)[0].status == m.EXEC_PASS
+
+
+def test_runner_publishes_actual_execution_collection_to_test_records(
+    store, db, tmp_path, monkeypatch
+):
+    import json
+
+    from src.testcase_box import test_library
+    from src.testcase_box.storage import BoxStore
+
+    box_db = tmp_path / "box.sqlite3"
+    record_batch = test_library.record_batch_execution
+    monkeypatch.setattr(
+        test_library, "record_batch_execution",
+        lambda execution: record_batch(execution, box_db_path=box_db),
+    )
+    batch_id = _batch(store, tmp_path, keys=("DEMO-1",))
+    collection = {"info": {"name": "Batch collection"}, "item": []}
+
+    def outcome(request, directory):
+        path = directory / "collection.json"
+        path.write_text(json.dumps(collection), encoding="utf-8")
+        return _outcome(m.EXEC_PASS, directory, collection_path=str(path))
+
+    script = Script(outcomes={"DEMO-1": [outcome]})
+    result = _runner(db, script).start(batch_id)
+    assert result.batch_status == m.BATCH_COMPLETED
+    execution = store.executions(batch_id)[0]
+    with BoxStore.open(box_db) as box:
+        record = box.list_test_library_records()[0]
+        assert record.source_ref == execution.id
+        assert record.collection == collection
+        assert record.summary["collection_path"] == execution.collection_path
+        assert box.add_test_library_record_to_collection(record.id).collection == collection
+
+
 class _Background:
     """runner در threadِ جدا، برای کنترل از تست."""
 

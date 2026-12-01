@@ -20,10 +20,12 @@ from src.task_sources.jira.errors import (
     JiraResponseError,
     JiraServerError,
     JiraWriteBlockedError,
+    JiraWriteDisabledError,
 )
 from src.task_sources.jira.importer import JiraImport, import_issue
 from src.task_sources.jira.keys import parse_issue_reference
 from src.task_sources.jira.settings import AUTH_ADFS, AUTH_PAT, JiraSettings
+from src.task_sources.jira.write import JiraWriteClient
 
 __all__ = [
     "AUTH_ADFS",
@@ -43,6 +45,8 @@ __all__ = [
     "JiraServerError",
     "JiraSettings",
     "JiraWriteBlockedError",
+    "JiraWriteClient",
+    "JiraWriteDisabledError",
     "import_issue",
     "parse_issue_reference",
 ]

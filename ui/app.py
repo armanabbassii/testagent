@@ -66,6 +66,7 @@ from ui.workflow_sidebar import (  # noqa: E402
     render_token_usage,
     render_workflow_nav,
     render_workflow_sidebar,
+    track_workflow_page,
 )
 from ui.workflow import (  # noqa: E402
     STATUS_LABELS,
@@ -436,6 +437,7 @@ def _render_header(state: WorkflowState) -> None:
 
 def single_issue_page() -> None:
     """ویزاردِ تک‌issue — همان رفتارِ قبلی، حالا یکی از دو صفحه‌ی ناوبری."""
+    track_workflow_page("single-issue")
     apply_execution_button_styles(STEP_COUNT)
     state = get_state()
 
@@ -492,6 +494,7 @@ def main() -> None:
             box_app.get_run_history_page(),
         ]
     )
+    track_workflow_page(page.url_path or "single-issue")
     page.run()
 
 

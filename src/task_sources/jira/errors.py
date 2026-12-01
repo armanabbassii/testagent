@@ -53,7 +53,11 @@ class JiraResponseError(JiraError):
 
 
 class JiraWriteBlockedError(JiraError):
-    """درخواستی غیر از GET به Jira — دسترسی فعلاً فقط‌خواندنی است و چیزی فرستاده نمی‌شود."""
+    """درخواستی غیر از GET از مسیرِ فقطخواندنی — چیزی فرستاده نمی‌شود."""
+
+
+class JiraWriteDisabledError(JiraError):
+    """مسیرِ نوشتنِ صریحِ Batch خاموش است (JIRA_WRITES_ENABLED)."""
 
 
 __all__ = [
@@ -69,4 +73,5 @@ __all__ = [
     "JiraResponseError",
     "JiraServerError",
     "JiraWriteBlockedError",
+    "JiraWriteDisabledError",
 ]

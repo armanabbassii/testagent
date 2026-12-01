@@ -1124,10 +1124,14 @@ class IssueExecutor:
         secrets |= jira_candidate_secrets([source.text for source in pipeline.task_sources(state)])
 
         # ── ۲. خطِ لوله‌ی موجود با دروازه ─────────────────────────────────
-        gate = _Gate(cancel, self._phase, outcome)
+        gate = _Gate(
+            cancel, self._phase, outcome,
+            on_snapshot=lambda current: _write_workflow_progress(request, writer.directory, current),
+        )
         try:
             run = self._run_pipeline(state, before_step=gate)
         finally:
+            _write_workflow_progress(request, writer.directory, state)
             # همان منبعِ مصرفِ ویزارد — نه برآورد و not reported به عنوان ۰.
             outcome.token_usage = {
                 str(step): usage.as_dict() for step, usage in state.usage.items()
@@ -1323,6 +1327,28 @@ class IssueExecutor:
             pass
 
 
+def _write_workflow_progress(
+    request: ExecutionRequest, directory: Path, state: WorkflowState
+) -> None:
+    """Atomic numeric-only UI snapshot; no prompts, credentials or response content."""
+    data = {
+        "execution_id": request.execution_id,
+        "token_usage": {
+            str(step): {
+                key: value if isinstance(value, int) and not isinstance(value, bool) else None
+                for key, value in usage.as_dict().items()
+            }
+            for step, usage in state.usage.items() if step in range(1, 6)
+        },
+    }
+    temporary = directory / "workflow_progress.tmp"
+    try:
+        temporary.write_text(json.dumps(data), encoding="utf-8")
+        temporary.replace(directory / "workflow_progress.json")
+    except OSError:
+        pass  # An optional UI snapshot must not affect the execution verdict.
+
+
 class _Gate:
     """before_stepِ run_all: لغو پیش از هر قدم؛ قابلِ اجرا بودن پیش از قدمِ ۳."""
 
@@ -1331,14 +1357,18 @@ class _Gate:
         cancel: threading.Event | None,
         on_phase: Callable[[str], None],
         outcome: ExecutionOutcome,
+        on_snapshot: Callable[[WorkflowState], None] | None = None,
     ) -> None:
         self._cancel = cancel
         self._on_phase = on_phase
         self._outcome = outcome
+        self._on_snapshot = on_snapshot
         self.cancelled = False
         self.runnability: Runnability | None = None
 
     def __call__(self, step: int, state: WorkflowState) -> bool:
+        if self._on_snapshot is not None:
+            self._on_snapshot(state)
         if self._cancel is not None and self._cancel.is_set():
             self.cancelled = True
             return False

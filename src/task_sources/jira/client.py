@@ -123,12 +123,17 @@ class JiraClient:
         return any(location.endswith(path) or path in location for path in _LOGIN_PATHS)
 
     def _request(self, method: str, path_or_url: str, **kwargs: Any) -> requests.Response:
-        """درخواست با نشستِ فعلی؛ نشستِ منقضی فقط یک بار دوباره ساخته می‌شود."""
+        """Read-only entry point; the dedicated writer uses the authenticated transport."""
         if method.upper() not in READ_ONLY_METHODS:
             raise JiraWriteBlockedError(
                 f"Jira access is read-only; refusing to send {method.upper()} "
                 f"{urlsplit(path_or_url).path or path_or_url}."
             )
+        return self._authenticated_request(method, path_or_url, **kwargs)
+
+    def _authenticated_request(
+        self, method: str, path_or_url: str, **kwargs: Any
+    ) -> requests.Response:
         with self._lock:
             self.ensure_authenticated()
             response = self._send(method, path_or_url, **kwargs)

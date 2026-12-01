@@ -47,16 +47,6 @@ from src.batch_testing.models import (
     EXEC_PASS,
     EXEC_QUEUED,
     EXEC_RUNNING,
-    PHASE_DONE,
-    PHASE_FINALIZE,
-    PHASE_JIRA_FETCH,
-    PHASE_NEWMAN,
-    PHASE_QUEUED,
-    PHASE_STEP1,
-    PHASE_STEP2,
-    PHASE_STEP3,
-    PHASE_STEP4,
-    PHASE_STEP5,
     REVIEW_NEEDS_REVIEW,
     Batch,
     Execution,
@@ -94,16 +84,9 @@ from src.task_sources.jira.agile import list_boards
 from src.task_sources.jira.errors import JiraError
 from src.token_usage import TokenUsage
 from ui.pipeline import jira_session
-from ui.workflow import (
-    STEP_COUNT,
-    STATUS_AVAILABLE,
-    STATUS_COMPLETED,
-    STATUS_CURRENT,
-    STATUS_FAILED,
-    STATUS_LOCKED,
-    STATUS_RUNNING,
-)
-from ui.workflow_sidebar import render_workflow_sidebar
+from ui.workflow import STEP_COUNT
+from ui.batch_workflow import execution_workflow, idle_workflow
+from ui.workflow_sidebar import BATCH_DISPLAY_KEY, render_workflow_sidebar, track_workflow_page
 
 # پایگاهِ داده — همان پیش‌فرضِ BatchStore؛ تست‌ها این را به پایگاهِ موقت می‌برند
 DB_PATH = DEFAULT_DB_PATH
@@ -149,56 +132,30 @@ _RESULT_MESSAGES = {
     RESULT_RETRIED: "The retry finished.",
 }
 
-# مرحله‌ی اجرای batch → همان قدمِ ویزارد که در سایدبار نشان داده میشود.
-_PHASE_STEP = {
-    PHASE_JIRA_FETCH: 1,
-    PHASE_STEP1: 1,
-    PHASE_STEP2: 2,
-    PHASE_STEP3: 3,
-    PHASE_STEP4: 4,
-    PHASE_STEP5: 5,
-    PHASE_NEWMAN: 5,
-    PHASE_FINALIZE: 5,
-    PHASE_DONE: 5,
-}
-_FAILED_EXECUTIONS = frozenset(
-    {EXEC_ERROR, EXEC_FAIL, EXEC_CANCELLED, EXEC_INTERRUPTED, EXEC_NOT_EXECUTED}
-)
-
-
 def service() -> BatchService:
     """سرویسِ پروسه (همان نمونه برای هر rerun و session) — بارِ اول بازیابیِ آغازین."""
     return get_service(DB_PATH)
 
 
 # ── سایدبارِ مشترکِ جریان و مصرفِ توکن ──────────────────────────────────────
-def _selected_batch_id(svc: BatchService) -> str:
-    """همان بُردی که داشبورد هم نشان میدهد — بدون ساختن runnerِ دوم."""
-    with svc.open_store() as store:
-        batches = store.list_batches(HISTORY_LIMIT)
-        selected = str(st.session_state.get(_BATCH_KEY) or "")
-        if selected and selected not in {batch.id for batch in batches}:
-            try:
-                batches.insert(0, store.get_batch(selected))
-            except Exception:  # noqa: BLE001 — شناسهی کهنه در session_state
-                selected = ""
-        active = store.active_batch()
-    if not selected:
-        job = svc.job
-        selected = (
-            (job.batch_id if job else "")
-            or (active.id if active else "")
-            or (batches[0].id if batches else "")
-        )
-    return selected
-
-
 def _batch_token_usage(batch: Batch, execution: Execution) -> dict[int, TokenUsage]:
     """مصرفِ ارائهشده در execution_summary.json — فقط اعدادِ واقعی، بدون تخمین."""
     try:
         payload = json.loads(read_artifact(batch, execution, "execution_summary.json"))
     except (FileNotFoundError, PermissionError, ValueError, OSError):
-        return {}
+        # While an executor runs, artifact_dir is not yet persisted in SQLite.
+        # Read only its numeric snapshot at the expected attempt path.
+        directory = (Path(batch.artifact_root) / batch.id).resolve()
+        path = (directory / execution.issue_key / f"execution_{execution.attempt}"
+                / "workflow_progress.json").resolve()
+        if not path.is_relative_to(directory):
+            return {}
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if payload.get("execution_id") != execution.id:
+                return {}
+        except (OSError, ValueError, AttributeError):
+            return {}
     data = payload.get("token_usage") if isinstance(payload, dict) else None
     if not isinstance(data, dict):
         return {}
@@ -216,79 +173,63 @@ def _batch_token_usage(batch: Batch, execution: Execution) -> dict[int, TokenUsa
     return result
 
 
-def _batch_workflow_state(svc: BatchService, batch_id: str) -> dict[str, Any]:
-    """وضعیتِ پنج قدم از دورترین مرحلهای که تلاشهای آخرِ batch دیدهاند."""
-    usages: dict[int, TokenUsage | None] = {
-        step: None for step in range(1, STEP_COUNT + 1)
-    }
-    executed: set[int] = set()
-    errors: set[int] = set()
-    running: set[int] = set()
-    furthest = 0
-    batch: Batch | None = None
-    executions: list[Execution] = []
+def _batch_workflow_state(
+    svc: BatchService, batch_id: str, runner_token: str, *, live: bool = False
+) -> dict[str, Any]:
+    """Only executions owned by this run; never aggregate historical attempts."""
+    with svc.open_store() as store:
+        batch = store.get_batch(batch_id)
+        executions = [e for e in store.executions(batch_id) if e.runner_token == runner_token]
+    if not executions:
+        state = idle_workflow()
+        state["progress_text"] = "Starting execution · 0 of 5 completed · 0%"
+        return state
+    running = [e for e in executions if e.status == EXEC_RUNNING]
+    queued = [e for e in executions if e.status == EXEC_QUEUED]
+    started = [e for e in executions if e.started_at]
+    if running:
+        execution = running[-1]
+    elif live and queued:
+        execution = queued[0]
+    else:
+        execution = max(started or executions, key=lambda e: (e.started_at or e.created_at, e.id))
+    return execution_workflow(execution, _batch_token_usage(batch, execution))
 
-    if batch_id:
+
+def _workflow_display(svc: BatchService) -> tuple[dict[str, Any], bool]:
+    job = svc.job
+    live = bool(job and job.running)
+    if live:
+        st.session_state[BATCH_DISPLAY_KEY] = {
+            "batch_id": job.batch_id, "runner_token": job.runner.token,
+        }
+    else:
         with svc.open_store() as store:
-            try:
-                batch = store.get_batch(batch_id)
-            except Exception:  # noqa: BLE001 — batchِ حذفشده در session_state
-                batch = None
-            if batch is not None:
-                executions = list(store.latest_executions(batch_id).values())
-
-    for execution in executions:
-        phase = execution.phase or PHASE_QUEUED
-        step = _PHASE_STEP.get(phase, 0)
-        furthest = max(furthest, step)
-        executed.update(range(1, step + 1))
-        if execution.status in (EXEC_QUEUED, EXEC_RUNNING):
-            running.add(step)
-        if execution.status in _FAILED_EXECUTIONS:
-            failed = _PHASE_STEP.get(execution.error_stage or phase, step)
-            if failed:
-                errors.add(failed)
-        if batch is not None:
-            for number, usage in _batch_token_usage(batch, execution).items():
-                usages[number] = usages[number].combine(usage) if usages[number] else usage
-                executed.add(number)
-
-    statuses: list[tuple[int, str]] = []
-    for step in range(1, STEP_COUNT + 1):
-        if step in errors:
-            status = STATUS_FAILED
-        elif step in running:
-            status = STATUS_RUNNING
-        elif step <= furthest:
-            status = STATUS_COMPLETED
-        elif step == furthest + 1:
-            status = STATUS_AVAILABLE
-        else:
-            status = STATUS_LOCKED
-        if not furthest and step == 1:
-            status = STATUS_CURRENT
-        statuses.append((step, status))
-
-    current = furthest or 1
-    completed = sum(
-        1 for _, status in statuses if status in (STATUS_COMPLETED, STATUS_RUNNING)
+            active = store.active_batch()
+        if active and runner_health(active, stale_after=svc.stale_after) == HEALTH_LIVE:
+            live = True
+            st.session_state[BATCH_DISPLAY_KEY] = {
+                "batch_id": active.id, "runner_token": active.owner_token,
+            }
+    identity = st.session_state.get(BATCH_DISPLAY_KEY)
+    if not identity:
+        return idle_workflow(), live
+    state = _batch_workflow_state(
+        svc, identity["batch_id"], identity["runner_token"], live=live
     )
-    return {
-        "statuses": statuses,
-        "usages": usages,
-        "executed": executed,
-        "errors": errors,
-        "current": current,
-        "progress": completed / STEP_COUNT,
-        "progress_text": (
-            f"Step {current} of {STEP_COUNT} · {completed} of {STEP_COUNT} completed"
-        ),
-    }
+    return state, live
 
 
 def _render_sidebar(svc: BatchService) -> None:
-    """همان سایدبارِ ویزارد: پنج قدم + جدولِ مصرفِ توکنِ کلِ batch."""
-    state = _batch_workflow_state(svc, _selected_batch_id(svc))
+    _, live = _workflow_display(svc)
+    with st.sidebar:
+        st.fragment(_render_sidebar_contents, run_every=REFRESH_S if live else None)(svc, live)
+
+
+def _render_sidebar_contents(svc: BatchService, was_live: bool) -> None:
+    state, live = _workflow_display(svc)
+    if was_live and not live:
+        st.rerun()  # Stop polling once; preserve this page session's final state.
     render_workflow_sidebar(
         statuses=state["statuses"],
         current_step=state["current"],
@@ -299,6 +240,10 @@ def _render_sidebar(svc: BatchService) -> None:
         disabled=True,  # اجرای batch خودکار است؛ ناوبریِ دستی معنی ندارد
         progress=state["progress"],
         progress_text=state["progress_text"],
+        key_prefix="workflow_sidebar_batch_nav",
+        idle=state["idle"],
+        in_sidebar=True,
+        caption="Usage for the current Batch execution only; previous attempts are kept in history.",
     )
 
 
@@ -382,6 +327,7 @@ def _go_to(view: str, batch_id: str = "") -> None:
 
 # ── صفحه ────────────────────────────────────────────────────────────────────
 def render() -> None:
+    track_workflow_page("batch-testing")
     apply_global_styles()
     svc = service()
     _render_sidebar(svc)
@@ -822,6 +768,10 @@ def _render_job_result(job: BatchJob) -> None:
 
 
 def _act(outcome) -> None:
+    if outcome.ok and getattr(outcome, "job", None) is not None:
+        st.session_state[BATCH_DISPLAY_KEY] = {
+            "batch_id": outcome.job.batch_id, "runner_token": outcome.job.runner.token,
+        }
     _flash(outcome.ok, outcome.message)
     st.rerun()
 

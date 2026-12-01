@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,20 @@ def _safe_read_json(path: str | Path | None) -> dict[str, Any] | None:
     except Exception:  # noqa: BLE001
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def _batch_collection(execution: Any) -> tuple[dict[str, Any] | None, str]:
+    """Only import a collection, never a Newman report/result as collection data."""
+    for field in ("collection_path", "request_collection_path"):
+        path = getattr(execution, field, None)
+        payload = _safe_read_json(path)
+        if (
+            payload is not None
+            and isinstance(payload.get("info"), dict)
+            and isinstance(payload.get("item"), list)
+        ):
+            return payload, str(path)
+    return None, ""
 
 
 def record_wizard_run(
@@ -111,6 +126,7 @@ def record_batch_execution(
         title = issue_key or execution_id
         if batch_id:
             title = f"{issue_key or 'Batch issue'} [{batch_id[:8]}]"
+        collection, collection_path = _batch_collection(execution)
         summary: dict[str, Any] = {
             "batch_id": batch_id,
             "issue_key": issue_key,
@@ -130,10 +146,11 @@ def record_batch_execution(
             "artifact_dir": getattr(execution, "artifact_dir", None),
             "newman_report_path": getattr(execution, "newman_report_path", None),
             "request_collection_path": getattr(execution, "request_collection_path", None),
+            "collection_path": collection_path or getattr(execution, "collection_path", None),
+            "newman_result_path": getattr(execution, "newman_result_path", None),
+            "newman_run_id": getattr(execution, "newman_run_id", None),
+            "newman_status": getattr(execution, "newman_status", None),
         }
-        collection = _safe_read_json(getattr(execution, "request_collection_path", None))
-        if collection is None:
-            collection = _safe_read_json(getattr(execution, "newman_report_path", None))
         with BoxStore.open(box_db_path) as store:
             store.upsert_test_library_record(
                 source_kind=TEST_LIBRARY_SOURCE_BATCH,
@@ -147,4 +164,26 @@ def record_batch_execution(
         logger.warning("Failed to record batch test library entry", exc_info=True)
 
 
-__all__ = ["record_batch_execution", "record_wizard_run", "record_wizard_step"]
+def repair_batch_execution_collections(
+    executions: Iterable[Any], *, box_db_path: Path | str = DEFAULT_DB_PATH
+) -> tuple[int, int]:
+    """Fill missing collections in existing records/copies without changing run history."""
+    records_repaired = copies_repaired = 0
+    with BoxStore.open(box_db_path) as store:
+        for execution in executions:
+            collection, path = _batch_collection(execution)
+            execution_id = str(getattr(execution, "id", "") or "").strip()
+            if collection is None or not execution_id:
+                continue
+            records, copies = store.restore_batch_execution_collection(
+                execution_id, collection, collection_path=path
+            )
+            records_repaired += records
+            copies_repaired += copies
+    return records_repaired, copies_repaired
+
+
+__all__ = [
+    "record_batch_execution", "record_wizard_run", "record_wizard_step",
+    "repair_batch_execution_collections",
+]

@@ -45,6 +45,7 @@ src/batch_testing/runner.py — اجرای ترتیبیِ issueهای یک batch
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import socket
 import sqlite3
@@ -354,11 +355,13 @@ class BatchRunner:
         poll_interval: float = POLL_INTERVAL_S,
         stale_after: float = STALE_AFTER_S,
         gate_factory: Callable[[], ExecutionGate] | None = None,
+        jira_publisher: Callable[..., None] | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.token = uuid.uuid4().hex
         # None = _default_gate در لحظه‌ی هر نشست (تست‌ها آن را به پوشه‌ی موقت می‌برند)
         self._gate_factory = gate_factory
+        self._jira_publisher = jira_publisher
         self._gate_lease: GateLease | None = None
         self._gate_failure: tuple[str, str] | None = None
         self._executor_factory = executor_factory
@@ -842,6 +845,26 @@ class BatchRunner:
         runner_stopped = cancel_event.is_set() and not monitor.cancel_requested.is_set()
         self._persist(store, execution.id, outcome, failure, runner_stopped)
         self._check_health()  # شکستِ heartbeat یا ذخیره‌ی phase → توقف پیش از issueِ بعدی
+        finished = store.get_execution(execution.id)
+        if finished.newman_result_path:
+            from src.batch_testing.jira_report import publish_batch_execution
+
+            def fence() -> None:
+                self._read_batch(store)
+                self._before_newman()
+                self._check_health()
+
+            fence()
+            try:
+                publisher = self._jira_publisher or publish_batch_execution
+                publisher(batch, finished, fence)
+            except _Stop:
+                raise
+            except Exception as exc:  # noqa: BLE001 — Jira does not change the test verdict
+                logging.getLogger("batch_testing.jira_report").warning(
+                    "Jira sync failed for %s (%s)", finished.issue_key, type(exc).__name__
+                )
+            self._check_health()
 
     def _record_phase(self, store: BatchStore, execution_id: str, phase: str) -> None:
         """پیشرفت از درونِ IssueExecutor — خطا خودِ اجرا را خراب نمی‌کند ولی runner را

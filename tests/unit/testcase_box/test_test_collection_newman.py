@@ -115,6 +115,46 @@ def test_run_test_collection_with_newman_skips_missing_collection(tmp_path, monk
     assert "No Postman collection" in results[0]["message"]
 
 
+def test_generated_batch_collection_can_be_rerun_with_newman(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import ui.box_app as box_app
+    from src.testcase_box.test_library import record_batch_execution
+
+    db = tmp_path / "box.sqlite3"
+    monkeypatch.setattr(box_app, "DB_PATH", db)
+    collection = {
+        "info": {"name": "Batch generated"},
+        "item": [{"name": "Check", "request": {"method": "GET", "url": "https://example.test"}}],
+    }
+    path = tmp_path / "collection.json"
+    path.write_text(json.dumps(collection), encoding="utf-8")
+    record_batch_execution(
+        SimpleNamespace(
+            id="batch-execution", batch_id="batch-1", issue_key="DEMO-1",
+            status="PASS", collection_path=str(path),
+        ),
+        box_db_path=db,
+    )
+    with BoxStore.open(db) as store:
+        source = store.list_test_library_records()[0]
+        copied = store.add_test_library_record_to_collection(source.id)
+    seen = []
+
+    class Engine:
+        def run(self, request):
+            seen.append(json.loads(request.collection_path.read_text(encoding="utf-8")))
+            return _FakeResult()
+
+    monkeypatch.setattr("src.test_execution.newman.NewmanExecutionEngine", Engine)
+    monkeypatch.setattr("src.auth.TokenProvider", _FakeTokenProvider)
+    results = box_app._run_test_collection_with_newman([copied])
+    assert len(results) == 1
+    assert results[0]["status"] == "PASS"
+    assert len(seen) == 1
+    assert seen[0]["item"] == collection["item"]
+
+
 def _seed_two_collections(tmp_path, monkeypatch):
     db = tmp_path / "box.sqlite3"
     monkeypatch.setattr(box_app_module(), "DB_PATH", db)

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
+
+import pytest
 
 from src.testcase_box.models import (
     TEST_LIBRARY_SOURCE_BATCH,
@@ -11,6 +14,7 @@ from src.testcase_box.test_library import (
     record_batch_execution,
     record_wizard_run,
     record_wizard_step,
+    repair_batch_execution_collections,
 )
 
 
@@ -161,6 +165,111 @@ def test_record_batch_execution_helper(tmp_path):
     assert rec.status == "FAIL"
     assert rec.summary["issue_key"] == "PODIUM-1"
     assert rec.summary["batch_id"] == "batch-abc"
+
+
+@pytest.mark.parametrize("status", ["PASS", "FAIL", "ERROR", "CANCELLED"])
+def test_batch_collection_snapshot_survives_copy_to_runnable_collection(tmp_path, status):
+    collection = {"info": {"name": "Generated batch"}, "item": []}
+    path = tmp_path / "collection.json"
+    path.write_text(json.dumps(collection), encoding="utf-8")
+    execution = SimpleNamespace(
+        id="exec-collection", batch_id="batch-1", issue_key="DEMO-1", status=status,
+        collection_path=str(path), newman_result_path="newman/result.json",
+        newman_run_id="newman-run", newman_status=status,
+    )
+    db = tmp_path / "box.sqlite3"
+    record_batch_execution(execution, box_db_path=db)
+    with BoxStore.open(db) as store:
+        record = store.list_test_library_records()[0]
+        assert record.collection == collection
+        assert record.summary["collection_path"] == str(path)
+        assert record.summary["newman_result_path"] == "newman/result.json"
+        copied = store.add_test_library_record_to_collection(record.id)
+        assert copied.collection == collection
+        assert copied.source_ref == execution.id
+        assert copied.status == status
+    # Persistence is a snapshot: source files can disappear without losing rerun data.
+    path.unlink()
+    with BoxStore.open(db) as store:
+        assert store.get_test_collection_record(copied.id).collection == collection
+
+
+@pytest.mark.parametrize("contents", ["missing", "not-json", '{"stats": {}, "requests": []}'])
+def test_invalid_or_missing_batch_collection_is_not_replaced_by_report(tmp_path, contents):
+    path = tmp_path / "collection.json"
+    if contents != "missing":
+        path.write_text(contents, encoding="utf-8")
+    report = tmp_path / "newman-report.json"
+    report.write_text('{"run": {"stats": {}, "executions": []}}', encoding="utf-8")
+    db = tmp_path / "box.sqlite3"
+    record_batch_execution(
+        SimpleNamespace(
+            id="exec-invalid", collection_path=str(path), newman_report_path=str(report)
+        ),
+        box_db_path=db,
+    )
+    with BoxStore.open(db) as store:
+        assert store.list_test_library_records()[0].collection is None
+
+
+def test_legacy_collection_path_is_supported(tmp_path):
+    collection = {"info": {"name": "Legacy"}, "item": []}
+    path = tmp_path / "collection.json"
+    path.write_text(json.dumps(collection), encoding="utf-8")
+    db = tmp_path / "box.sqlite3"
+    record_batch_execution(
+        SimpleNamespace(id="legacy", request_collection_path=str(path)),
+        box_db_path=db,
+    )
+    with BoxStore.open(db) as store:
+        assert store.list_test_library_records()[0].collection == collection
+
+
+def test_repair_fills_existing_records_and_copies_without_changing_identity(tmp_path):
+    db = tmp_path / "box.sqlite3"
+    collection = {"info": {"name": "Recovered"}, "item": []}
+    path = tmp_path / "collection.json"
+    path.write_text(json.dumps(collection), encoding="utf-8")
+    execution = SimpleNamespace(id="exec-repair", collection_path=str(path))
+    with BoxStore.open(db) as store:
+        record = store.upsert_test_library_record(
+            source_kind=TEST_LIBRARY_SOURCE_BATCH, source_ref=execution.id,
+            title="User title", status="FAIL", summary={"keep": "metadata"},
+        )
+        copied = store.add_test_library_record_to_collection(record.id)
+    assert repair_batch_execution_collections([execution], box_db_path=db) == (1, 1)
+    assert repair_batch_execution_collections([execution], box_db_path=db) == (0, 0)
+    with BoxStore.open(db) as store:
+        fixed = store.get_test_library_record(record.id)
+        fixed_copy = store.get_test_collection_record(copied.id)
+        for item, original in ((fixed, record), (fixed_copy, copied)):
+            assert item.id == original.id
+            assert item.title == original.title
+            assert item.status == original.status
+            assert item.created_at == original.created_at
+            assert item.summary["keep"] == "metadata"
+            assert item.collection == collection
+
+
+def test_repair_does_not_overwrite_existing_collection_or_touch_wizard(tmp_path):
+    db = tmp_path / "box.sqlite3"
+    original = {"info": {"name": "Original"}, "item": []}
+    replacement = {"info": {"name": "Changed artifact"}, "item": []}
+    path = tmp_path / "collection.json"
+    path.write_text(json.dumps(replacement), encoding="utf-8")
+    with BoxStore.open(db) as store:
+        for kind in (TEST_LIBRARY_SOURCE_BATCH, TEST_LIBRARY_SOURCE_SINGLE_ISSUE):
+            record = store.upsert_test_library_record(
+                source_kind=kind, source_ref="exec-same", title="Keep", status="PASS",
+                collection=original,
+            )
+            store.add_test_library_record_to_collection(record.id)
+    assert repair_batch_execution_collections(
+        [SimpleNamespace(id="exec-same", collection_path=str(path))], box_db_path=db
+    ) == (0, 0)
+    with BoxStore.open(db) as store:
+        assert all(r.collection == original for r in store.list_test_library_records())
+        assert all(r.collection == original for r in store.list_test_collection_records())
 
 
 def test_add_test_library_record_to_collection_is_idempotent(tmp_path):

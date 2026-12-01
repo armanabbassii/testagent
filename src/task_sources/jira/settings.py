@@ -34,6 +34,8 @@ class JiraSettings:
     max_attachment_chars: int = 100_000
     # بودجه‌ی کلِ متنِ پیوست‌های یک issue — بعد از سقفِ هر پیوست اعمال می‌شود.
     max_total_attachment_chars: int = 200_000
+    # فقط مسیرِ صریحِ نوشتنِ نتیجه‌ی Batch را فعال میکند؛ بقیهٔ JiraClient فقطخواندنی است.
+    writes_enabled: bool = False
 
     @property
     def verify(self) -> str | bool:
@@ -98,6 +100,7 @@ class JiraSettings:
             max_attachment_bytes=config.JIRA_MAX_ATTACHMENT_BYTES,
             max_attachment_chars=config.JIRA_MAX_ATTACHMENT_CHARS,
             max_total_attachment_chars=config.JIRA_MAX_TOTAL_ATTACHMENT_CHARS,
+            writes_enabled=config.JIRA_WRITES_ENABLED,
         )
 
 

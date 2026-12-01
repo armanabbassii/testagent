@@ -96,6 +96,8 @@ from src.testcase_box.models import (
     SOURCE_BATCH,
     SOURCE_IMPORT,
     SOURCE_MANUAL,
+    TEST_LIBRARY_SOURCE_BATCH,
+    TEST_LIBRARY_SOURCE_SINGLE_ISSUE,
     TITLE_MAX_CHARS,
     BoxCase,
     case_key,
@@ -375,15 +377,26 @@ def _render_test_library(*, as_page: bool = False) -> None:
     else:
         st.subheader("Test Records", anchor=False)
     st.caption(
-        "Execution records from single-issue wizard runs (one record per run). "
+        "Execution records from Single-Issue Wizard (one per run) and Batch Tests "
+        "(one per execution attempt). "
         "Records are stored in TestCase Box and are kept even when Newman was not run."
+    )
+    source_options = {
+        "All": None,
+        "Single-Issue Wizard": TEST_LIBRARY_SOURCE_SINGLE_ISSUE,
+        "Batch Tests": TEST_LIBRARY_SOURCE_BATCH,
+    }
+    source_filter = st.selectbox(
+        "Source", list(source_options), key="box_test_library_source"
     )
     if not DB_PATH.exists():
         st.info("No TestCase Box database exists yet.", icon=":material/inventory_2:")
         return
     try:
         with BoxStore.open(DB_PATH) as store:
-            records = store.list_test_library_records(limit=300)
+            records = store.list_test_library_records(
+                source_kind=source_options[source_filter], limit=300
+            )
     except (StorageError, sqlite3.Error) as exc:
         st.error(f"Could not load Test Records ({type(exc).__name__}).", icon=":material/error:")
         return
@@ -394,8 +407,7 @@ def _render_test_library(*, as_page: bool = False) -> None:
     filtered = [
         r
         for r in records
-        if r.source_kind == "SINGLE_ISSUE_WIZARD"
-        and (not status_filter or status_filter in str(r.status).upper())
+        if not status_filter or status_filter in str(r.status).upper()
     ]
     st.caption(f"Showing {len(filtered)} of {len(records)} records.")
     if not filtered:
@@ -430,7 +442,7 @@ def _render_test_library(*, as_page: bool = False) -> None:
     st.data_editor(
         table_df,
         hide_index=True,
-        use_container_width=True,
+        width="stretch",
         disabled=disabled_cols,
         column_config={
             "Title": st.column_config.TextColumn("Title", width="medium"),

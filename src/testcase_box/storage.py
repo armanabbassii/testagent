@@ -62,6 +62,7 @@ from src.testcase_box.models import (
     SCRIPTS_NOT_REQUIRED,
     SCRIPTS_PENDING,
     SOURCE_BATCH,
+    TEST_LIBRARY_SOURCE_BATCH,
     TEST_LIBRARY_SOURCES,
     UNIT_FINAL,
     UNIT_QUEUED,
@@ -1457,6 +1458,46 @@ class BoxStore:
                 f"Test library record {record_id}",
             )
         )
+
+    def restore_batch_execution_collection(
+        self, execution_id: str, collection: dict[str, Any], *, collection_path: str
+    ) -> tuple[int, int]:
+        """Repair only empty Batch collection snapshots, keeping IDs and user data intact."""
+        if not isinstance(collection.get("info"), dict) or not isinstance(collection.get("item"), list):
+            raise ValueError("A Postman collection with info and item is required.")
+        validate_json("batch collection", collection)
+        with self.transaction():
+            row = self._db.execute(
+                "SELECT * FROM box_test_library_records WHERE source_kind = ? AND source_ref = ?",
+                (TEST_LIBRARY_SOURCE_BATCH, execution_id),
+            ).fetchone()
+            if row is None:
+                return 0, 0
+            source = _test_library_record(row)
+            payload = collection if source.collection is None else source.collection
+            stamp = now()
+            repaired = 0
+            if source.collection is None:
+                summary = {**source.summary, "collection_path": collection_path}
+                self._write(
+                    "UPDATE box_test_library_records SET collection_json = ?, summary_json = ?, "
+                    "updated_at = ? WHERE id = ? AND collection_json IS NULL",
+                    (to_json(payload), to_json(summary), stamp, source.id),
+                )
+                repaired = 1
+            copies = self._db.execute(
+                "SELECT id, summary_json FROM box_test_collection_records "
+                "WHERE source_record_id = ? AND source_kind = ? AND collection_json IS NULL",
+                (source.id, TEST_LIBRARY_SOURCE_BATCH),
+            ).fetchall()
+            for copy in copies:
+                summary = {**_load(copy["summary_json"]), "collection_path": collection_path}
+                self._write(
+                    "UPDATE box_test_collection_records SET collection_json = ?, summary_json = ?, "
+                    "updated_at = ? WHERE id = ? AND collection_json IS NULL",
+                    (to_json(payload), to_json(summary), stamp, copy["id"]),
+                )
+            return repaired, len(copies)
 
     def list_test_library_records(
         self,

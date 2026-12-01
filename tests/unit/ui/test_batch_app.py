@@ -155,7 +155,9 @@ class TestWorkflowSidebar:
             batch_id = _batch(store, tmp_path)
             batch = store.get_batch(batch_id)
             for issue, usage in reported.items():
-                execution = store.create_execution(batch_id, issue, trigger=m.TRIGGER_INITIAL)
+                execution = store.create_execution(
+                    batch_id, issue, trigger=m.TRIGGER_INITIAL, runner_token="current-run"
+                )
                 store.start_execution(execution.id)
                 directory = (
                     Path(batch.artifact_root) / batch.id / issue / f"execution_{execution.attempt}"
@@ -170,21 +172,169 @@ class TestWorkflowSidebar:
 
         assert app.exception == []
         assert [header.value for header in app.sidebar.subheader] == ["Workflow"]
-        assert app.sidebar.status[0].label == "LLM token usage · 429 tokens"
+        # Opening a page must not attach old completed runs, even if selected in history.
+        assert app.sidebar.status[0].label == "LLM token usage · 0 tokens"
+        app.session_state["_batch_workflow_display"] = {
+            "batch_id": batch_id, "runner_token": "current-run",
+        }
+        app.run()
+        # Only the last execution of this page's run, never an aggregate of old issues.
+        assert app.sidebar.status[0].label == "LLM token usage · 99 tokens"
         table = app.sidebar.dataframe[0].value
         assert table.iloc[0]["Step"] == "Step 1"
-        assert table.iloc[0]["Total"] == "165"
+        assert table.iloc[0]["Total"] == "55"
         assert table.iloc[-1]["Step"] == "All steps"
-        assert table.iloc[-1]["Total"] == "429"
+        assert table.iloc[-1]["Total"] == "99"
         nav = [
             button
             for button in app.sidebar.button
-            if button.key.startswith("workflow_sidebar_nav_")
+            if button.key.startswith("workflow_sidebar_batch_nav_")
         ]
         assert [button.key for button in nav] == [
-            f"workflow_sidebar_nav_{step}" for step in range(1, 6)
+            f"workflow_sidebar_batch_nav_{step}" for step in range(1, 6)
         ]
         assert all(button.disabled for button in nav)
+
+    def test_idle_ignores_historical_batch_and_retained_job(self, hosted, db, tmp_path, script):
+        svc, _ = hosted
+        script.gates.clear()
+        with BatchStore.open(db) as store:
+            batch_id = _batch(store, tmp_path)
+        assert svc.start(batch_id).ok
+        assert svc.wait(WAIT_S)
+        app = _page(batch_app.VIEW_BATCH)
+        assert not app.exception
+        assert app.sidebar.status[0].label == "LLM token usage · 0 tokens"
+        assert all(value == "0" for value in app.sidebar.dataframe[0].value["Total"])
+        assert not any(b.proto.type == "primary" for b in app.sidebar.button)
+        assert "Ready to run" in app.sidebar.get("progress")[0].proto.text
+
+    def test_live_reruns_completion_and_page_return_are_isolated(
+        self, hosted, db, tmp_path, script
+    ):
+        svc, factory = hosted
+        with BatchStore.open(db) as store:
+            batch_id = _batch(store, tmp_path)
+        navigation_page = '''
+import streamlit as st
+from ui import batch_app
+from ui.app import get_state, _render_sidebar
+from ui.workflow_sidebar import track_workflow_page
+route = st.selectbox("Test workspace", ["batch-testing", "single-issue", "runs"])
+track_workflow_page(route)
+if route == "batch-testing":
+    batch_app.render()
+else:
+    state = get_state()
+    _render_sidebar(state)
+'''
+        app = AppTest.from_string(navigation_page, default_timeout=60).run()
+        # Give the wizard an unrelated state that navigation must never clear.
+        from ui.workflow import INPUT_TASK_DESCRIPTION, WorkflowState
+        from src.token_usage import TokenUsage
+
+        wizard = WorkflowState()
+        wizard.set_input(INPUT_TASK_DESCRIPTION, "Keep wizard input")
+        wizard.usage[1] = TokenUsage(calls=1, total_tokens=987)
+        app.session_state["workflow_state"] = wizard
+        app.session_state["batch_view"] = batch_app.VIEW_BATCH
+        app.run()
+        _button(app, "batch_start").click().run()
+        assert script.started["DEMO-3"].wait(WAIT_S)
+        identity = app.session_state["_batch_workflow_display"].copy()
+        for _ in range(2):
+            app.run()
+            assert app.session_state["_batch_workflow_display"] == identity
+        assert len(factory.runners) == 1
+        assert "0 of 5 completed" in app.sidebar.get("progress")[0].proto.text
+        # An execution advances while this page is open: sidebar follows SQLite
+        # and a numeric snapshot, not a cached progress value.
+        with BatchStore.open(db) as store:
+            current = next(e for e in store.executions(batch_id) if e.status == m.EXEC_RUNNING)
+            store.update_execution(
+                current.id, owner_token=identity["runner_token"], phase=m.PHASE_STEP3
+            )
+            batch = store.get_batch(batch_id)
+        directory = Path(batch.artifact_root) / batch.id / current.issue_key / f"execution_{current.attempt}"
+        (directory / "workflow_progress.json").write_text(json.dumps({
+            "execution_id": current.id,
+            "token_usage": {"1": {"calls": 1, "total_tokens": 27}},
+        }), encoding="utf-8")
+        app.run()
+        assert "2 of 5 completed · 40%" in app.sidebar.get("progress")[0].proto.text
+        assert app.sidebar.status[0].label == "LLM token usage · 27 tokens"
+        # Leave while running. The runner must survive; returning reattaches to it.
+        app.selectbox[0].select("single-issue").run()
+        assert svc.busy
+        assert app.sidebar.status[0].label == "LLM token usage · 987 tokens"
+        app.selectbox[0].select("batch-testing").run()
+        assert app.session_state["_batch_workflow_display"] == identity
+        assert app.session_state["workflow_state"].inputs[INPUT_TASK_DESCRIPTION] == "Keep wizard input"
+        script.gates["DEMO-3"].set()
+        assert svc.wait(WAIT_S)
+        app.run()
+        assert "5 of 5 completed" in app.sidebar.get("progress")[0].proto.text
+        app.run()
+        assert "5 of 5 completed" in app.sidebar.get("progress")[0].proto.text
+        with BatchStore.open(db) as store:
+            snapshot = store.executions(batch_id)
+        app.selectbox[0].select("runs").run()
+        app.selectbox[0].select("batch-testing").run()
+        assert "Ready to run" in app.sidebar.get("progress")[0].proto.text
+        assert app.sidebar.status[0].label == "LLM token usage · 0 tokens"
+        with BatchStore.open(db) as store:
+            assert store.executions(batch_id) == snapshot
+        assert app.session_state["workflow_state"].usage[1].total_tokens == 987
+
+    def test_new_execution_does_not_inherit_usage_from_previous_attempt(
+        self, hosted, db, tmp_path, script
+    ):
+        svc, _ = hosted
+        with BatchStore.open(db) as store:
+            batch_id = _batch(store, tmp_path)
+            old = store.create_execution(
+                batch_id, "DEMO-3", trigger=m.TRIGGER_INITIAL, runner_token="previous-run"
+            )
+            store.start_execution(old.id)
+            batch = store.get_batch(batch_id)
+            directory = Path(batch.artifact_root) / batch.id / "DEMO-3" / "execution_1"
+            directory.mkdir(parents=True)
+            (directory / "execution_summary.json").write_text(
+                json.dumps({"token_usage": {"1": {"calls": 1, "total_tokens": 999}}}),
+                encoding="utf-8",
+            )
+            store.finish_execution(old.id, m.EXEC_PASS, phase=m.PHASE_DONE, artifact_dir=str(directory))
+        app = _page(batch_app.VIEW_BATCH)
+        _button(app, "batch_start").click().run()
+        assert script.started["DEMO-1"].wait(WAIT_S) or script.started["DEMO-3"].wait(WAIT_S)
+        # A previous completed issue is kept by the runner, but never appears in
+        # the new run's sidebar token totals.
+        assert not app.exception
+        assert all("999" != value for value in app.sidebar.dataframe[0].value["Total"])
+
+    def test_live_numeric_snapshot_uses_execution_id_and_not_old_summary(
+        self, hosted, db, tmp_path
+    ):
+        from ui.batch_app import _batch_token_usage
+
+        with BatchStore.open(db) as store:
+            batch_id = _batch(store, tmp_path)
+            execution = store.create_execution(batch_id, "DEMO-3", trigger=m.TRIGGER_INITIAL)
+            execution = store.start_execution(execution.id)
+            batch = store.get_batch(batch_id)
+        directory = Path(batch.artifact_root) / batch.id / "DEMO-3" / "execution_1"
+        directory.mkdir(parents=True)
+        path = directory / "workflow_progress.json"
+        path.write_text(json.dumps({
+            "execution_id": execution.id,
+            "token_usage": {"1": {"calls": 1, "total_tokens": 27}},
+        }), encoding="utf-8")
+        assert _batch_token_usage(batch, execution)[1].total_tokens == 27
+        path.write_text(json.dumps({
+            "execution_id": "previous-execution",
+            "token_usage": {"1": {"calls": 1, "total_tokens": 999}},
+        }), encoding="utf-8")
+        assert _batch_token_usage(batch, execution) == {}
 
 
 class TestBatchCreation:

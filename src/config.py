@@ -146,6 +146,9 @@ JIRA_MAX_ATTACHMENT_CHARS: int = int(os.getenv("JIRA_MAX_ATTACHMENT_CHARS", "100
 # چند پیوستِ بزرگ می‌توانستند یک تسکِ کوچک را به درخواستی چندصدهزار کاراکتری
 # تبدیل کنند. Description و Commentها هرگز در این بودجه حساب یا بریده نمی‌شوند.
 JIRA_MAX_TOTAL_ATTACHMENT_CHARS: int = int(os.getenv("JIRA_MAX_TOTAL_ATTACHMENT_CHARS", "200000"))
+# تنها مسیر نوشتنِ Jira (کامنت/transition/اتچمنتِ نتیجه‌ی Batch) با این فلگ باز می‌شود.
+# بقیه‌ی کد عمداً فقط GET میفرستد؛ پیشفرض خاموش است تا نوشتنِ ناخواسته ممکن نباشد.
+JIRA_WRITES_ENABLED: bool = _env_bool("JIRA_WRITES_ENABLED", False)
 
 # ── Podium access token (اختیاری — فقط برای اجرای Newman در Batch) ─────────────
 # توکنِ دسترسی با POST {"refreshToken": ...} به PODIUM_TOKEN_REFRESH_URL گرفته
