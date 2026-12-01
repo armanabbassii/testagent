@@ -88,6 +88,30 @@ class TokenUsage:
             cached_tokens=_add(self.cached_tokens, other.cached_tokens),
         )
 
+    def as_dict(self) -> dict[str, int | None]:
+        """Serializable provider-reported counts (no estimation)."""
+        return {
+            "calls": self.calls,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.total_tokens,
+            "cached_tokens": self.cached_tokens,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> "TokenUsage | None":
+        """Read the stored shape; malformed input means "not reported"."""
+        if not isinstance(data, dict):
+            return None
+        calls = as_int(data.get("calls"))
+        return cls(
+            calls=max(0, calls) if calls is not None else 0,
+            prompt_tokens=as_int(data.get("prompt_tokens")),
+            completion_tokens=as_int(data.get("completion_tokens")),
+            total_tokens=as_int(data.get("total_tokens")),
+            cached_tokens=as_int(data.get("cached_tokens")),
+        )
+
 
 # گیرنده‌ی فعالِ همین اجرا؛ پیش‌فرض None یعنی «هیچ‌کس مصرف را نمی‌خواهد».
 _usage_sink: ContextVar[UsageSink | None] = ContextVar("llm_usage_sink", default=None)

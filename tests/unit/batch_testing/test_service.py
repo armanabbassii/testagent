@@ -117,7 +117,7 @@ def _discovery(*candidates: Candidate) -> DiscoveryResult:
         board_type="scrum",
         filter_id="100",
         sub_query="",
-        column_name="QC Test",
+        column_name="TEST",
         column_status_ids=frozenset({"10"}),
         target_status_ids=frozenset({"10"}),
         active_sprint_ids=(7,),
@@ -149,7 +149,7 @@ class TestBatchCreation:
         new = _new(postman_files, tmp_path)
         assert [issue.issue_key for issue in new.issues] == ["DEMO-2", "DEMO-1", "DEMO-5"]
         assert (new.board_id, new.board_name, new.board_type) == (42, "Podium", "scrum")
-        assert new.criteria == {"column": "QC TEST", "status": "Manual Test", "label": "backend"}
+        assert new.criteria == {"column": "TEST", "status": "Manual Test", "label": "backend"}
         sub_task = new.issues[1]
         assert (sub_task.issue_type, sub_task.parent_key) == ("Sub-task", "DEMO-2")
 

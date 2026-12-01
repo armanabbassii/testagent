@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import json
+import threading
 from dataclasses import dataclass, field
-from types import SimpleNamespace
 
 from src.testcase_box.storage import BoxStore
 
@@ -26,6 +27,7 @@ class _FakeArtifacts:
 class _FakeResult:
     status: str = "PASS"
     error_message: str = ""
+    error_kind: str = ""
     stats: _FakeStats = field(default_factory=_FakeStats)
     artifacts: _FakeArtifacts = field(default_factory=_FakeArtifacts)
 
@@ -64,14 +66,23 @@ def test_run_test_collection_with_newman_runs_records_with_collection(tmp_path, 
             html.write_text("<html>ok</html>", encoding="utf-8")
             return _FakeResult(artifacts=_FakeArtifacts(html_report=str(html)))
 
+    class _FakeToken:
+        value = "test-access-token"
+
+    class _FakeTokenProvider:
+        def fetch(self):
+            return _FakeToken()
+
     monkeypatch.setattr("src.test_execution.newman.NewmanExecutionEngine", _FakeEngine)
+    monkeypatch.setattr("src.auth.TokenProvider", _FakeTokenProvider)
 
     results = box_app._run_test_collection_with_newman(records)
 
     assert len(results) == 2
     assert all(r["status"] == "PASS" for r in results)
-    assert {r["origin"] for r in results} == {"postman", "test library"}
+    assert {r["origin"] for r in results} == {"postman", "test records"}
     assert len(calls) == 2
+    assert all(c.access_token == "test-access-token" for c in calls)
 
 
 def test_run_test_collection_with_newman_skips_missing_collection(tmp_path, monkeypatch):
@@ -102,3 +113,150 @@ def test_run_test_collection_with_newman_skips_missing_collection(tmp_path, monk
     assert len(results) == 1
     assert results[0]["status"] == "SKIPPED"
     assert "No Postman collection" in results[0]["message"]
+
+
+def _seed_two_collections(tmp_path, monkeypatch):
+    db = tmp_path / "box.sqlite3"
+    monkeypatch.setattr(box_app_module(), "DB_PATH", db)
+    with BoxStore.open(db) as store:
+        ids = []
+        for name in ("first", "second"):
+            record = store.add_postman_collection_to_collection(
+                title=name,
+                collection={"info": {"name": name}, "item": []},
+                source_ref=f"postman:{name}",
+            )
+            ids.append(record.id)
+        records = store.list_test_collection_records()
+    return db, records, ids
+
+
+def box_app_module():
+    import ui.box_app as box_app
+
+    return box_app
+
+
+class _FakeToken:
+    value = "test-access-token"
+
+
+class _FakeTokenProvider:
+    def fetch(self):
+        return _FakeToken()
+
+
+def _persisted_statuses(db):
+    paths = list((db.parent / "test_collection_runs").glob("*/run_record.json"))
+    assert len(paths) == 1
+    raw = json.loads(paths[0].read_text(encoding="utf-8"))
+    return [item["status"] for item in raw["items"]]
+
+
+def test_stop_before_start_marks_every_collection_cancelled(tmp_path, monkeypatch):
+    box_app = box_app_module()
+    db, records, _ = _seed_two_collections(tmp_path, monkeypatch)
+
+    def _no_token_provider():
+        raise AssertionError("token must not be fetched when stopping before start")
+
+    monkeypatch.setattr("src.auth.TokenProvider", _no_token_provider)
+    monkeypatch.setattr(
+        "src.test_execution.newman.NewmanExecutionEngine",
+        lambda: (_ for _ in ()).throw(AssertionError("engine must not run")),
+    )
+
+    event = threading.Event()
+    event.set()
+    snapshots = []
+    results = box_app._run_test_collection_with_newman(
+        records,
+        cancel_event=event,
+        on_item=lambda snapshot, done, total: snapshots.append([i["status"] for i in snapshot]),
+    )
+
+    assert [item["status"] for item in results] == ["CANCELLED", "CANCELLED"]
+    assert "Stopped by user" in results[0]["message"]
+    assert snapshots == [["CANCELLED", "CANCELLED"]]
+    assert _persisted_statuses(db) == ["CANCELLED", "CANCELLED"]
+
+
+def test_stop_mid_run_marks_remaining_collections_cancelled(tmp_path, monkeypatch):
+    box_app = box_app_module()
+    db, records, ids = _seed_two_collections(tmp_path, monkeypatch)
+    calls = []
+
+    class _StoppingEngine:
+        def run(self, request, cancel_event=None):
+            calls.append(request)
+            assert cancel_event is not None
+            cancel_event.set()
+            return _FakeResult()
+
+    monkeypatch.setattr("src.test_execution.newman.NewmanExecutionEngine", _StoppingEngine)
+    monkeypatch.setattr("src.auth.TokenProvider", _FakeTokenProvider)
+
+    snapshots = []
+    results = box_app._run_test_collection_with_newman(
+        records,
+        cancel_event=threading.Event(),
+        on_item=lambda snapshot, done, total: snapshots.append([i["status"] for i in snapshot]),
+    )
+
+    assert len(calls) == 1
+    assert [item["status"] for item in results] == ["PASS", "CANCELLED"]
+    assert {item["id"] for item in results} == set(ids)
+    assert snapshots == [["PASS"], ["PASS", "CANCELLED"]]
+    assert _persisted_statuses(db) == ["PASS", "CANCELLED"]
+
+
+def test_engine_cancelled_result_is_displayed_as_cancelled(tmp_path, monkeypatch):
+    box_app = box_app_module()
+    _, records, _ = _seed_two_collections(tmp_path, monkeypatch)
+    records = records[:1]
+
+    class _CancellingEngine:
+        def run(self, request, cancel_event=None):
+            cancel_event.set()
+            return _FakeResult(
+                status="ERROR",
+                error_message="The Newman run was cancelled.",
+                error_kind="PROCESS_CANCELLED",
+            )
+
+    monkeypatch.setattr("src.test_execution.newman.NewmanExecutionEngine", _CancellingEngine)
+    monkeypatch.setattr("src.auth.TokenProvider", _FakeTokenProvider)
+
+    results = box_app._run_test_collection_with_newman(records, cancel_event=threading.Event())
+
+    assert len(results) == 1
+    assert results[0]["status"] == "CANCELLED"
+
+
+def test_run_all_job_registry_starts_one_job_and_stop_sets_event(tmp_path, monkeypatch):
+    box_app = box_app_module()
+    _, records, _ = _seed_two_collections(tmp_path, monkeypatch)
+    monkeypatch.setattr(box_app, "_TC_RUN_JOBS", {})
+    seen = {}
+
+    def _fake_run(record_list, *, cancel_event=None, on_item=None):
+        seen["event"] = cancel_event
+        cancel_event.wait(timeout=5)
+        return [{"id": rec.id, "status": "CANCELLED"} for rec in record_list]
+
+    monkeypatch.setattr(box_app, "_run_test_collection_with_newman", _fake_run)
+
+    assert box_app._tc_stop_run_job() is False
+    assert box_app._tc_start_run_job(records) is True
+    assert box_app._tc_start_run_job(records) is False
+    assert box_app._tc_stop_run_job() is True
+
+    state = box_app._tc_job_state()
+    thread = state["thread"]
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert seen["event"].is_set()
+    state = box_app._tc_job_state()
+    assert state["done"] is True
+    assert state["stop_requested"] is True
+    assert state["results"][0]["status"] == "CANCELLED"

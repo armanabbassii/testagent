@@ -45,6 +45,7 @@ from src.task_sources.jira import JiraClient, JiraImport, JiraSettings
 from src.task_sources.jira import import_issue as real_import_issue
 from src.task_sources.jira.importer import STAGE_ISSUE
 from src.task_sources.task_input import TaskComment, TaskInput
+from src.token_usage import TokenUsage, report_usage
 from src.test_execution.newman.locator import locate
 from src.test_execution.newman.redaction import SanitizationError
 from src.test_execution.newman.models import (
@@ -505,6 +506,50 @@ class TestPipelineGate:
         assert [item["test_case_id"] for item in result.blocked] == ["TC-002", "TC-003"]
 
 
+    def test_token_usage_comes_from_the_shared_workflow_state(self, tmp_path, monkeypatch):
+        """The batch outcome reuses WorkflowState.usage, never a text estimate."""
+        original_task = _TaskAnalysisLLM.chat
+        original_scenario = _ScenarioLLM.chat
+
+        def task_chat(self, **kwargs):
+            response = original_task(self, **kwargs)
+            report_usage(
+                LLMResponse(
+                    "{}",
+                    prompt_tokens=100,
+                    completion_tokens=10,
+                    total_tokens=110,
+                    cached_tokens=5,
+                )
+            )
+            return response
+
+        def scenario_chat(self, **kwargs):
+            accepted = {
+                key: kwargs[key]
+                for key in ("user_message", "system_prompt", "temperature", "max_tokens")
+                if key in kwargs
+            }
+            response = original_scenario(self, **accepted)
+            report_usage(
+                LLMResponse("{}", prompt_tokens=200, completion_tokens=20, total_tokens=220)
+            )
+            return response
+
+        monkeypatch.setattr(_TaskAnalysisLLM, "chat", task_chat)
+        monkeypatch.setattr(_ScenarioLLM, "chat", scenario_chat)
+
+        outcome, _ = _execute(tmp_path)
+
+        assert outcome.status == "PASS", outcome.error_message
+        assert outcome.token_usage["1"] == TokenUsage(1, 100, 10, 110, 5).as_dict()
+        assert outcome.token_usage["3"] == TokenUsage(1, 200, 20, 220).as_dict()
+        summary = json.loads(
+            Path(outcome.step_artifacts["summary"]).read_text(encoding="utf-8")
+        )
+        assert summary["token_usage"] == outcome.token_usage
+
+
 # ── قدمِ ۵ و Newman ─────────────────────────────────────────────────────────
 
 
@@ -745,7 +790,7 @@ class TestArtifacts:
                     1,
                     "b",
                     "scrum",
-                    "QC Test",
+                    "TEST",
                     {},
                     {},
                     (IssueSnapshot("DEMO-7"),),

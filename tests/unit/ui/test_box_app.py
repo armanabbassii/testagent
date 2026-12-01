@@ -107,7 +107,7 @@ def _keys(app: AppTest) -> set[str]:
 
 
 class TestNavigation:
-    def test_main_pages_include_test_library_collection_and_runs(self):
+    def test_main_pages_include_test_library_and_unified_newman_runs(self):
         tree = ast.parse((_REPO_ROOT / "ui" / "app.py").read_text(encoding="utf-8"))
         pages = [
             node
@@ -121,25 +121,23 @@ class TestNavigation:
             for page in pages
         ]
         assert [page["title"] for page in described] == [
-            "Single issue",
-            "Batch testing",
-            "Test Library",
-            "Test Collection",
-            "Runs",
+            "Single-Issue Wizard",
+            "Batch Tests",
+            "Test Records",
+            "Newman Runs",
         ]
         assert [page["url_path"] for page in described] == [
             "single-issue",
             "batch-testing",
             "test-library",
-            "test-collection",
             "runs",
         ]
-        assert [page.get("default", False) for page in described] == [True, False, False, False, False]
+        assert [page.get("default", False) for page in described] == [True, False, False, False]
 
     def test_the_app_still_opens_on_the_wizard(self):
         app = AppTest.from_file(str(_REPO_ROOT / "ui" / "app.py"), default_timeout=120).run()
         assert not app.exception
-        assert app.title[0].value == "Test case generator"
+        assert app.title[0].value == "Single-Issue Wizard"
         assert "workflow_state" in app.session_state
 
 

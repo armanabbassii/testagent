@@ -38,6 +38,16 @@ from typing import Any
 from uuid import uuid4
 
 from src.token_usage import TokenUsage, collect_usage
+from ui.usage_view import (
+    USAGE_NO_CALLS,
+    USAGE_NOT_AVAILABLE,
+    USAGE_NOT_REPORTED,
+    build_usage_rows,
+    format_tokens,
+    has_cached_tokens,
+    usage_totals_from,
+    usage_values,
+)
 
 # تعدادِ قدم‌های جریان. مرزهای ناوبری از همین عدد مشتق می‌شوند.
 STEP_COUNT = 5
@@ -611,51 +621,28 @@ def progress_text(state: WorkflowState) -> str:
 # ── نمایشِ مصرفِ توکن ────────────────────────────────────────────────────────
 
 # «گزارش‌نشده» با «صفر» فرق دارد؛ «اجرا نشده» هم با هیچ‌کدام.
-USAGE_NOT_AVAILABLE = "—"
-USAGE_NO_CALLS = "no calls"
-USAGE_NOT_REPORTED = "not reported"
+# ثابتهای نمایش در ui.usage_view تعریف میشوند و اینجا فقط وارد میشوند تا
+# ویزارد و Batch از یک منبعِ واحد استفاده کنند.
 
 
 def _format_tokens(value: int | None) -> str:
     """عددِ توکن با جداکننده‌ی هزارگان؛ نبودِ مقدار با خطِ تیره نشان داده می‌شود."""
-    return USAGE_NOT_AVAILABLE if value is None else f"{value:,}"
+    return format_tokens(value)
 
 
 def usage_totals(state: WorkflowState) -> TokenUsage | None:
     """جمعِ مصرفِ همه‌ی قدم‌ها؛ ``None`` یعنی هنوز هیچ فراخوانی‌ای ثبت نشده."""
-    total = TokenUsage()
-    found = False
-    for usage in state.usage.values():
-        if usage.calls:
-            total = total.combine(usage)
-            found = True
-    return total if found else None
+    return usage_totals_from(state.usage.values())
 
 
 def has_cached_usage(state: WorkflowState) -> bool:
     """آیا جایی توکنِ کش‌شده گزارش شده است؟ (برای نمایشِ ستونِ جدا)"""
-    return any(
-        usage.cached_tokens is not None for usage in state.usage.values()
-    )
+    return has_cached_tokens(state.usage.values())
 
 
 def _usage_values(usage: TokenUsage | None, executed: bool) -> tuple[str, str, str]:
     """(prompt، completion، total) برای یک ردیف — با تفکیکِ حالت‌های ممکن."""
-    if not executed:
-        return USAGE_NOT_AVAILABLE, USAGE_NOT_AVAILABLE, USAGE_NOT_AVAILABLE
-    if usage is None or usage.calls == 0:
-        return USAGE_NOT_AVAILABLE, USAGE_NOT_AVAILABLE, USAGE_NO_CALLS
-    if (
-        usage.prompt_tokens is None
-        and usage.completion_tokens is None
-        and usage.total_tokens is None
-    ):
-        return USAGE_NOT_AVAILABLE, USAGE_NOT_AVAILABLE, USAGE_NOT_REPORTED
-    return (
-        _format_tokens(usage.prompt_tokens),
-        _format_tokens(usage.completion_tokens),
-        _format_tokens(usage.total_tokens),
-    )
+    return usage_values(usage, executed)
 
 
 def usage_rows(state: WorkflowState) -> list[dict[str, str]]:
@@ -666,38 +653,14 @@ def usage_rows(state: WorkflowState) -> list[dict[str, str]]:
     فراخوانی بوده ولی ارائه‌دهنده usage نداده است. هیچ‌کدام با صفرِ گمراه‌کننده
     نمایش داده نمی‌شوند.
     """
-    show_cached = has_cached_usage(state)
-    rows: list[dict[str, str]] = []
-
-    for step in range(1, STEP_COUNT + 1):
-        usage = state.usage_for(step)
-        executed = (
-            state.has_result(step) or bool(state.error(step)) or usage is not None
-        )
-        prompt, completion, total = _usage_values(usage, executed)
-        row = {
-            "Step": f"Step {step}" + (" ⚠" if state.error(step) else ""),
-            "Prompt": prompt,
-            "Completion": completion,
-            "Total": total,
-        }
-        if show_cached:
-            row["Cached"] = _format_tokens(usage.cached_tokens if usage else None)
-        rows.append(row)
-
-    totals = usage_totals(state)
-    executed = totals is not None
-    prompt, completion, total = _usage_values(totals, executed)
-    total_row = {
-        "Step": "All steps",
-        "Prompt": prompt,
-        "Completion": completion,
-        "Total": total,
-    }
-    if show_cached:
-        total_row["Cached"] = _format_tokens(totals.cached_tokens if totals else None)
-    rows.append(total_row)
-    return rows
+    usages = {step: state.usage_for(step) for step in range(1, STEP_COUNT + 1)}
+    executed_steps = [
+        step
+        for step, usage in usages.items()
+        if state.has_result(step) or bool(state.error(step)) or usage is not None
+    ]
+    error_steps = [step for step in usages if state.error(step)]
+    return build_usage_rows(usages, executed_steps, error_steps)
 
 
 __all__ = [

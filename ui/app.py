@@ -34,6 +34,7 @@ if str(_REPO_ROOT) not in sys.path:
 import streamlit as st  # noqa: E402
 
 from src.agents.test_case_generator.source_selection import SourceSelection  # noqa: E402
+from src.token_usage import TokenUsage  # noqa: E402
 from ui import (  # noqa: E402
     batch_app,
     box_app,
@@ -47,6 +48,7 @@ from ui.components import (  # noqa: E402
     STATUS_ICONS,
     STEP_SYMBOLS,
     apply_execution_button_styles,
+    apply_global_styles,
     status_badge,
     status_line,
     take_run_all_request,
@@ -60,6 +62,11 @@ from ui.pipeline import (  # noqa: E402
     RunOutcome,
     run_all,
 )
+from ui.workflow_sidebar import (  # noqa: E402
+    render_token_usage,
+    render_workflow_nav,
+    render_workflow_sidebar,
+)
 from ui.workflow import (  # noqa: E402
     STATUS_LABELS,
     STEP_COUNT,
@@ -69,8 +76,6 @@ from ui.workflow import (  # noqa: E402
     error_retry_message,
     progress_text,
     stale_message,
-    usage_rows,
-    usage_totals,
 )
 
 _STATE_KEY = "workflow_state"
@@ -119,6 +124,22 @@ def _done_count(state: WorkflowState) -> int:
         for step in range(1, STEP_COUNT + 1)
         if state.has_result(step) and not state.is_stale(step) and not state.error(step)
     )
+
+
+def _usage_inputs(
+    state: WorkflowState,
+) -> tuple[dict[int, TokenUsage | None], list[int], list[int]]:
+    """Map the wizard state onto the shared sidebar renderer's inputs."""
+    usages: dict[int, TokenUsage | None] = {
+        step: state.usage_for(step) for step in range(1, STEP_COUNT + 1)
+    }
+    executed = [
+        step
+        for step, usage in usages.items()
+        if state.has_result(step) or bool(state.error(step)) or usage is not None
+    ]
+    errors = [step for step in usages if state.error(step)]
+    return usages, executed, errors
 
 
 def _progress_lines(state: WorkflowState) -> str:
@@ -210,26 +231,29 @@ def _render_run_outcome(state: WorkflowState) -> None:
 
 
 def _render_indicator(state: WorkflowState) -> None:
-    """نوارِ پنج‌قدمی: یک کارت برای هر قدم با وضعیتش — همیشه در دیدِ کاربر.
-
-    پرش به قدمی که پیش‌نیازش وجود ندارد ممکن نیست: دکمه‌اش غیرفعال است. روی
-    صفحه‌ی باریک کارت‌ها به ردیفِ بعد می‌روند.
-    """
+    """Workflow step indicator - compact Kibana-style cards with preserved navigation logic."""
+    done = _done_count(state)
+    st.markdown(
+        f'<div class="tf-workflow-progress">{done} / {STEP_COUNT} completed</div>',
+        unsafe_allow_html=True,
+    )
     with st.container(horizontal=True, gap="small"):
         for step, status in state.statuses():
+            unlocked = state.is_unlocked(step)
+            is_current = step == state.current_step
             with st.container(border=True, gap="small", key=f"workflow_step_card_{step}"):
                 if st.button(
                     f"Step {step}",
                     key=f"workflow_nav_{step}",
                     icon=STATUS_ICONS[status],
-                    type="primary" if step == state.current_step else "secondary",
-                    disabled=state.run_in_progress or not state.is_unlocked(step),
-                    help=f"{STEP_TITLES[step]} — {STATUS_LABELS[status]}",
+                    type="primary" if is_current else "secondary",
+                    disabled=state.run_in_progress or not unlocked,
+                    help=f"{STEP_TITLES[step]} - {STATUS_LABELS[status]}",
                     width="stretch",
                 ):
                     state.go_to(step)
                     st.rerun()
-                st.caption(f"{STEP_SYMBOLS[step]} {STEP_TITLES[step]}")
+                st.caption(STEP_TITLES[step])
                 status_badge(status)
 
 
@@ -338,33 +362,21 @@ def _render_token_usage(state: WorkflowState) -> None:
     ستونِ Cached فقط وقتی نمایش داده می‌شود که جایی گزارش شده باشد.
     جمعِ کل در عنوانِ بخش هم دیده می‌شود تا جدول بسته بماند.
     """
-    totals = usage_totals(state)
-    label = "LLM token usage"
-    if totals is not None and totals.total_tokens is not None:
-        label += f" · {totals.total_tokens:,} tokens"
-    with st.expander(label, icon=":material/data_usage:"):
-        st.dataframe(usage_rows(state), hide_index=True, width="stretch")
-        st.caption(
-            "Provider-reported usage. Each step's count includes every model call it "
-            "made (batches and retries), and is replaced — not added — when the step "
-            "is run again. A failed run keeps what it already consumed."
-        )
+    usages, executed, errors = _usage_inputs(state)
+    render_token_usage(usages, executed_steps=executed, error_steps=errors)
 
 
 def _render_sidebar_steps(state: WorkflowState) -> None:
-    """فهرستِ فشرده‌ی قدم‌ها — همان قواعدِ قفلِ نوارِ بالای صفحه."""
-    st.progress(_done_count(state) / STEP_COUNT, text=progress_text(state))
-    for step, status in state.statuses():
-        if st.button(
-            f"{step} · {STEP_TITLES[step]}",
-            key=f"workflow_sidebar_nav_{step}",
-            icon=STATUS_ICONS[status],
-            type="primary" if step == state.current_step else "tertiary",
-            disabled=state.run_in_progress or not state.is_unlocked(step),
-            help=STATUS_LABELS[status],
-        ):
-            state.go_to(step)
-            st.rerun()
+    """Workflow step navigation in sidebar - uniform spacing and readable labels."""
+    render_workflow_nav(
+        state.statuses(),
+        current_step=state.current_step,
+        is_unlocked=state.is_unlocked,
+        on_navigate=state.go_to,
+        disabled=state.run_in_progress,
+        progress=_done_count(state) / STEP_COUNT,
+        progress_text=progress_text(state),
+    )
 
 
 def _render_reset(state: WorkflowState) -> None:
@@ -392,27 +404,34 @@ def _render_reset(state: WorkflowState) -> None:
 
 def _render_sidebar(state: WorkflowState) -> None:
     """پیشرفت و ناوبریِ فشرده، مصرفِ توکن و بازنشانیِ جریان (با تأیید)."""
-    with st.sidebar:
-        st.subheader("Workflow", icon=":material/route:")
-        _render_sidebar_steps(state)
-        st.space("small")
-        _render_token_usage(state)
-        _render_reset(state)
+    usages, executed, errors = _usage_inputs(state)
+    render_workflow_sidebar(
+        statuses=state.statuses(),
+        current_step=state.current_step,
+        is_unlocked=state.is_unlocked,
+        on_navigate=state.go_to,
+        disabled=state.run_in_progress,
+        progress=_done_count(state) / STEP_COUNT,
+        progress_text=progress_text(state),
+        usages=usages,
+        executed_steps=executed,
+        error_steps=errors,
+        footer=lambda: _render_reset(state),
+    )
 
 
 def _render_header(state: WorkflowState) -> None:
     with st.container(
         horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"
     ):
-        st.title("Test case generator", icon=":material/route:", width="content")
-        st.badge(progress_text(state), icon=":material/timeline:", color="gray")
+        st.title("Single-Issue Wizard", width="content")
+        st.caption(progress_text(state))
     st.caption(
-        "Steps 1–5 in one application. Each step receives the previous step's "
-        "result automatically. Run them one at a time — every result waits for your "
-        "review before the next step unlocks — or use Run All in Step 1 to run all "
-        "five without stopping. Step 5 exports the Postman collection. No API is "
-        "called and no collection is executed from this page."
+        "Run the 5-step workflow to generate a reviewed Postman collection. "
+        "Each step uses the previous result automatically; review and approve before the next step unlocks, "
+        "or use Run All from Step 1."
     )
+    st.divider()
 
 
 def single_issue_page() -> None:
@@ -434,48 +453,43 @@ def single_issue_page() -> None:
 
 
 def main() -> None:
-    _logo = str(Path(__file__).resolve().parent / "assets" / "logo.svg")
+    _logo = str(Path(__file__).resolve().parent / "assets" / "dotin_logo.png")
     st.set_page_config(
-        page_title="Test case generator",
+        page_title="Test Agent",
         page_icon=_logo,
         layout="wide",
     )
-    st.logo(_logo, icon_image=_logo)
-    # سه بخشِ جدا: ویزاردِ تک‌issue (پیش‌فرض)، Batch Testing (ui/batch_app.py) و
-    # کتابخانه‌ی TestCase Box (ui/box_app.py) — هیچ‌کدام وضعیتِ دیگری را نمی‌خواند
+    apply_global_styles()
+    # پنج بخش جدا: ویزارد تک issue (پیش فرض)، Batch Testing (ui/batch_app.py)،
+    # کتابخانه TestCase Box، Newman Runs و Run History — هیچ کدام وضعیت دیگری را نمی خواند
     page = st.navigation(
         [
             st.Page(
                 single_issue_page,
-                title="Single issue",
+                title="Single-Issue Wizard",
                 icon=":material/route:",
                 url_path="single-issue",
                 default=True,
             ),
             st.Page(
                 batch_app.render,
-                title="Batch testing",
+                title="Batch Tests",
                 icon=":material/playlist_play:",
                 url_path="batch-testing",
             ),
             st.Page(
                 box_app.render_test_library_page,
-                title="Test Library",
+                title="Test Records",
                 icon=":material/folder_open:",
                 url_path="test-library",
             ),
             st.Page(
-                box_app.render_test_collection_page,
-                title="Test Collection",
-                icon=":material/collections_bookmark:",
-                url_path="test-collection",
-            ),
-            st.Page(
                 box_app.render_runs_page,
-                title="Runs",
+                title="Newman Runs",
                 icon=":material/play_circle:",
                 url_path="runs",
             ),
+            box_app.get_run_history_page(),
         ]
     )
     page.run()

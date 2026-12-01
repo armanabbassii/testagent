@@ -669,3 +669,287 @@ _(پایان ورودیهای ثبتشده؛ ورودی بعدی را در هم�
 - **تغییرات UI:** در `ui/app.py` صفحه `TestCase Box` با سه `st.Page` جداگانه جایگزین شد: `Test Library` (`test-library`)، `Test Collection` (`test-collection`)، `Runs` (`runs`). در `ui/box_app.py` رندرکننده‌های صفحه‌ای `render_test_library_page`، `render_test_collection_page`، `render_runs_page` اضافه شدند؛ `render()` قدیمی برای سازگاری تست/standalone حفظ شد.
 - **تست‌ها:** `tests/unit/ui/test_box_app.py` برای ساختار nav جدید به‌روزرسانی شد. اعتبارسنجی: `uv run pytest -q --no-cov tests/unit/ui/test_box_app.py tests/unit/ui/test_box_execution.py tests/unit/ui/test_box_import.py` → **83 passed**. `ruff check` روی فایل‌های touched پاس.
 - **نکته:** برای مشاهده در UI، Streamlit ری‌استارت شود.
+
+### 2026-11-28 — بازنام‌گذاری منوهای اصلی UI
+
+- **درخواست:** نام منوها شفاف‌تر شود.
+- **تغییرات:** `Single issue` → `Single-Issue Wizard`, `Batch testing` → `Batch Tests`, `Test Library` → `Test Records`, `Runnable Collection` ← `Test Collection`, `Runs` → `Newman Runs`. اعمال در `ui/app.py`, `ui/box_app.py`, `ui/box_runs.py`, `ui/batch_app.py` و تست‌های UI مرتبط. شناسه‌های داخلی/DB (`TestLibraryRecord`, `TestCollectionRecord`, ثابت‌های storage) بدون تغییر ماندند.
+- **اعتبارسنجی:** `uv run pytest -q --no-cov tests/unit/ui/test_box_app.py tests/unit/ui/test_box_execution.py tests/unit/ui/test_box_import.py tests/unit/ui/test_batch_app.py tests/unit/testcase_box/test_test_collection_newman.py` → **101 passed**.
+- **نکته:** برای مشاهده در UI، Streamlit ری‌استارت شود.
+
+### 2026-11-28 — Kibana/EUI-inspired light UI redesign (Streamlit)
+
+- **درخواست:** ریدیزاین سراسری UI با الهام از Kibana Discover (تم روشن، compact، enterprise، بدون گرادیان/سایه سنگین).
+- **تغییرات:**
+  - `.streamlit/config.toml`: تم از dark به light Kibana-style تغییر کرد؛ primary `#0077CC`, پس‌زمینه سفید، sidebar روشن، borderهای `#D3DAE6`, فونت Inter، radius 4px، وضعیت‌های رنگی EUI.
+  - `ui/components.py`: `apply_global_styles()` اضافه شد و CSS سراسری Kibana-like تزریق می‌کند (توکن‌های طراحی، هدر تیره، sidebar سفید 286px، دکمه/ورودی/جدول/expander/tab/card فلت و compact). استایل دکمه‌های اجرایی Run Step/Run All به تم روشن آبی به‌روزرسانی شد.
+  - `ui/app.py`, `ui/batch_app.py`, `ui/box_app.py`: فراخوانی `apply_global_styles()` در entry point/page renderers اضافه شد.
+- **محدودیت Streamlit:** هدر سراسری/نوار ثانویه/toolbar کوئری دقیقا مانند یک اپ React سفارشی قابل بازسازی کامل نیست بدون شکستن ساختار Streamlit؛ ظاهر از طریق theme + CSS global تا حد ممکن به Kibana نزدیک شد و منطق/route/state/APIها حفظ شدند.
+- **اعتبارسنجی:** `uv run ruff check ui/components.py ui/app.py ui/batch_app.py ui/box_app.py .streamlit/config.toml` ✅؛ `uv run python -c "from ui.components import apply_global_styles, apply_execution_button_styles; print('ok')"` ✅.
+- **نکته:** برای مشاهده، Streamlit را ری‌استارت کنید: `uv run --group ui streamlit run ui/app.py`
+
+### 2026-11-28 — TestFlow AI UI refinement (header overlap, branding, workflow cards)
+
+- **درخواست:** اعمال spec ریزطراحی Kibana/EUI: رفع overlap عنوان با هدر (بدون z-index-only)، هدر سراسری TestFlow AI، حذف Deploy/branding اضافی، sidebar 256px/WORKSPACE، workflow cards فشرده و خوانا، contrast بدون fade کل container، آیکون‌سازی consistent، responsive.
+
+- **ریشه‌یابی overlap:** هدر `stHeader` در Streamlit رفتار layout پیش‌فرض دارد و با CSS ساده می‌تواند روی content بیفتد؛ راه‌حل پایدار در Streamlit: `header[data-testid="stHeader"]` به صورت `position: fixed; top:0; height:48px; z-index:999` + رزرو فضا با `.main .block-container { padding-top: calc(var(--header-height) + 20px) !important; }` و `section[data-testid="stSidebar"] { padding-top: var(--header-height) !important; }`. این fix z-index-only نیست چون فضای layout رزرو شده است؛ تأیید بصری نهایی نیاز به اجرای Streamlit دارد.
+
+- **تغییرات:**
+  - `ui/assets/testflow_logo.svg`: لوگوی TestFlow AI اضافه شد.
+  - `ui/components.py`: توکن‌های CSS به مقادیر spec نزدیک‌تر شد (`--header-bg:#25282F`, `--sidebar-bg:#FFFFFF`, `--border:#CDD3DF`, `--primary:#0077CC`, `--header-height:48px`, `--sidebar-width:256px`). `apply_global_styles()` حالا brand ثابت `TestFlow AI` را در هدر تزریق می‌کند. Deploy/MainMenu/footer مخفی شدند. استایل nav sidebar (WORKSPACE label، active border-left 3px، hover/readable) و workflow step card CSS اضافه شد. Locked card فقط متن را muted می‌کند (`--text-disabled:#7A869A`) نه کل container.
+  - `ui/app.py`: `st.set_page_config` به TestFlow AI با favicon SVG؛ حذف `st.logo` تکراری؛ هدر صفحه به `Single-Issue Wizard` + توضیح کوتاه + divider؛ `_render_indicator` به کارت‌های فشرده با progress `done / 5 completed`، status subtitle خوانا، و حفظ کامل key/callback/navigation logic. ایمپورت statusهای لازم اضافه شد.
+  - `ui/batch_app.py`, `ui/box_app.py`: favicon/title به TestFlow AI logo.
+  - تست‌های UI: `tests/unit/ui/test_batch_app.py` و `tests/unit/ui/test_box_app.py` برای عنوان جدید wizard به‌روز شدند.
+
+- **اعتبارسنجی:** `uv run ruff check ui/components.py ui/app.py ui/batch_app.py ui/box_app.py` ✅؛ `uv run pytest tests/unit/ui/test_box_app.py --no-cov -q` => **31 passed**؛ `uv run pytest tests/unit/ui/test_batch_app.py --no-cov -q` => **16 passed**. `test_box_execution.py`/`test_box_import.py` در این پاس به‌دلیل زمان اجرا کامل نشدند (تغییرات منطق کسب‌وکار نداشتند).
+
+- **محدودیت Streamlit:** ساختار secondary nav / query toolbar دقیقاً مثل React قابل پیاده‌سازی بومی نیست؛ ظاهر با theme+CSS+ساختار موجود نزدیک شده و منطق/route/state/API حفظ شده است. برای تأیید بصری نهایی، ری‌استارت لازم است: `uv run --group ui streamlit run ui/app.py`.
+
+### 2026-11-28 — UI refinement: global page spacing + workflow sidebar alignment
+
+- **درخواست:** کاهش فاصله عنوان تا navbar در همه صفحات، یکسان‌سازی فاصله/تراز workflow در sidebar، حذف لوگوی navbar، و اعمال spec ساختاریافته.
+
+- **تغییرات:**
+  - `ui/components.py`: توکن‌های layout مشترک اضافه شد (`--navbar-height`, `--page-padding-top:16px`, `--page-padding-x:24px`, title/description/section gap). `main .block-container` padding-top = `calc(var(--navbar-height)+var(--page-padding-top))` تا هدر fixed یک‌بار رزرو شود و فاصله عنوان ثابت 16px باشد. h1 margin-top صفر و margin-bottom کنترل‌شده. CSS workflow sidebar به layout چپ‌چین با ستون عدد ثابت، عنوان flex، آیکون راست، ارتفاع min 48px، active/locked/completed styles؛ number با CSS per-step fallback (`::before content`) و data attributes با `st.html` script.
+  - `ui/app.py`: `_render_sidebar_steps` حالا label فقط عنوان است، دکمه‌ها `width="stretch"` داخل container gap small؛ بعد از رندر script کوچکی `data-step/data-status` را برای CSS ست می‌کند. منطق navigation/state بدون تغییر.
+
+- **اعتبارسنجی:** `uv run ruff check ...` ✅؛ `uv run pytest tests/unit/ui/test_box_app.py tests/unit/ui/test_batch_app.py --no-cov -q` => **47 passed**.
+
+- **نکته:** فاصله یکسان عنوان در همه صفحات از block-container مشترک می‌آید؛ تأیید بصری نهایی بعد از ری‌استارت: `uv run --group ui streamlit run ui/app.py`.
+
+### 2026-11-28 – Test Records: action column in table, remove bottom detail panel
+
+- **درخواست:** دکمه `Add to Runnable Collection` از پنل جزئیات پایین جدول Test Records به داخل خود جدول منتقل شود (ستون قابل کلیک برای هر رکورد) و بخش توضیحات/جزئیات پایین حذف شود.
+- **تغییرات (`ui/box_app.py`, `render_test_records`):**
+  - جدول `st.dataframe` + `st.selectbox("Record details")` + کانتینر جزئیات پایین (عنوان/کپشن/دکمه Add/`st.json` خلاصه/expander خروجی Postman/پیام بدون Postman) حذف شد.
+  - به‌جای آن، جدول ردیفی با `st.columns` رندر می‌شود: هدر ستون‌ها + یک ردیف به‌ازای هر رکورد فیلترشده، با ستون آخر `Runnable` شامل دکمه `Add` (همان key قبلی `box_test_library_add_{r.id}`) و `help="Add to Runnable Collection"`.
+  - رفتار افزودن به Runnable Collection حفظ شد: `BoxStore.add_test_library_record_to_collection`, موفقیت با `st.toast`, خطا با `st.error` و `type(exc).__name__`.
+  - فیلترها/کپشن تعداد رکوردها/حالت خالی بدون تغییر. route/state/API ذخیره‌سازی تغییر نکرد.
+- **اعتبارسنجی:** `uv run python -m py_compile ui/box_app.py` ✅، `uv run ruff check ui/box_app.py ui/components.py ui/app.py` ✅، `uv run pytest tests/unit/ui/test_box_app.py --no-cov -q` => **31 passed**، `uv run pytest tests/unit/ui/test_box_execution.py tests/unit/ui/test_box_import.py --no-cov -q` => **52 passed**.
+- **نکته:** مشاهده تغییر UI نیازمند ری‌استارت کامل Streamlit: `uv run --group ui streamlit run ui/app.py`.
+- **اصلاح ظاهری (همان روز):** جدول Test Records به‌جای layout ستونی `st.columns` با `st.data_editor` (ظاهر جدول، مشابه Runnable Collection) پیاده شد؛ ستون‌های داده `disabled` و ستون `Add to Runnable` به‌صورت `CheckboxColumn` قابل کلیک برای افزودن به Runnable Collection. پس از افزودن موفق، state جدول پاک و `st.rerun()` می‌شود.
+- **اصلاح بعدی (همان روز):** `CheckboxColumn` به `ButtonColumn` تغییر کرد تا اکشن به‌شکل دکمه `Add` (بدون تیک/تغییر وضعیت دایره‌ای) نمایش داده شود؛ کلیک روی دکمه همان افزودن به Runnable Collection را انجام می‌دهد.
+- **رفع باگ کلیک (همان روز):** کلیک `ButtonColumn` در `st.data_editor` به‌صورت trigger widget ثبت می‌شود، نه `edited_rows`. برای تشخیص کلیک، به `ButtonColumn` کلید `box_test_library_add_btn` داده شد و payload کلیک (`{"row": ..., "label": ...}`) از `st.session_state` خوانده می‌شود؛ پس از افزودن موفق، toast از طریق `_box_test_library_add_toast` در rerun بعدی نمایش داده می‌شود و stateهای trigger/table پاک می‌شوند. آرگومان ناسازگار `disabled=False` از `ButtonColumn` حذف شد.
+
+### 2026-11-28 – Fix: global UI styles lost after Add/rerun (Test Records)
+
+- **علامت:** بعد از کلیک `Add` در Test Records، استایل سراسری Kibana-inspired partially به حالت پیش‌فرض Streamlit برمی‌گشت (navbar/sidebar/WORKSPACE/padding/title/active nav).
+- **ریشه محتمل:** `apply_global_styles()` در `ui/components.py` تزریق CSS را با گارد session-state (`_tf_css_run_token` == `script_run_id`) گیت می‌کرد؛ در سناریو rerun/abort این گارد می‌توانست تزریق CSS را در اجرای جدید skip کند. همچنین `_inject_sidebar_brand()` از `components.v1.html` با آرگومان‌های یکسان استفاده می‌کرد که امکان cache/عدم اجرای مجدد اسکریپت بعد از rebuild DOM را داشت.
+- **فیکس:**
+  - CSS سراسری در هر full script run تزریق می‌شود؛ گیت session-state حذف شد. dedup فقط داخل همان run با attribute روی script run context (`_tf_global_css_injected`) انجام می‌شود.
+  - برند سایدبار با `components.v1.html` + nonce یکتا در هر run تزریق می‌شود تا cache مانع اجرای اسکریپت نشود؛ اسکریپت mount دارای retry کوتاه است. dedup داخل run با `_tf_sidebar_brand_injected`.
+  - مسیر Add در Test Records بدون تغییر بیزینس‌لاجیک نگه داشته شد (افزودن رکورد + toast + rerun تمیز).
+- **اعتبارسنجی:** `uv run python -m py_compile ui/components.py ui/box_app.py ui/app.py ui/batch_app.py` ✅، `uv run ruff check ui/components.py ui/box_app.py ui/app.py ui/batch_app.py` ✅، `uv run pytest tests/unit/ui/test_box_app.py tests/unit/ui/test_batch_app.py --no-cov -q` => **47 passed**.
+- **نکته:** نیاز به ری‌استارت کامل Streamlit: `uv run --group ui streamlit run ui/app.py`.
+
+### 2026-11-28 – Reopen/fix: global UI styles reset after Add (Test Records) — root cause & stable fix
+
+- **علامت گزارش‌شده:** بعد از کلیک `Add` در Test Records، UI به استایل پیش‌فرض Streamlit برمی‌گشت (navbar/sidebar/branding/WORKSPACE/padding/title/active nav). فیکس قبلی ناکافی بود؛ یک تلاش میانی با تزریق CSS به `<head>` والد از طریق `components.v1.html` باعث رگرسیون بصری شد و برگشت داده شد.
+- **ریشه واقعی:** `_KIBANA_GLOBAL_CSS` فقط `<style>...</style>` است. در Streamlit 1.36، `st.html()` محتوای فقط-style را به **event container** می‌فرستد (`_html_only_style_tags` → `event_dg._enqueue`)؛ event container می‌تواند در rerun/`st.rerun()` پاک شود و CSS سراسری از بین برود. گیت session-state قبلی (`_tf_css_run_token`) هم در سناریوی rerun abort می‌توانست تزریق را skip کند.
+- **فیکس پایدار:** `apply_global_styles()` در `ui/components.py` به مسیر پایدار `st.html` (main flow) برگشت، اما با دو اصلاح: (1) حذف گیت session-state؛ dedup فقط داخل همان run با context attribute (`_tf_global_css_injected`)؛ (2) افزودن marker مخفی غیر-style (`<span data-tf-css-marker ... display:none>` ) به payload تا `st.html` آن را style-only تشخیص ندهد و به event container نفرستد. برند سایدبار با `components.v1.html(height=0)` و اسکریپت idempotent (با retry کوتاه) تزریق می‌شود.
+- **اعتبارسنجی:** `uv run python -m py_compile ui/components.py ui/box_app.py ui/app.py ui/batch_app.py` ✅، `uv run ruff check ...` ✅، `uv run pytest tests/unit/ui/test_box_app.py tests/unit/ui/test_batch_app.py --no-cov -q` => **47 passed**. تأیید بصری کامل (رنگ/عرض/padding) با ابزار snapshot متنی محدود است؛ نیاز به تأیید دستی پس از ری‌استارت: `uv run --group ui streamlit run ui/app.py`.
+- **فایل‌های تغییر یافته:** `ui/components.py`, `docs/PROJECT_CONTEXT.md` (و حذف دکمه‌های دیباگ موقت از `ui/box_app.py` در حین بررسی).
+
+### 2026-11-28 – Fix: navbar/sidebar jump on Add (Test Records rerun)
+
+- **علامت:** با کلیک Add در Test Records، navbar و بالای sidebar می‌پرید و فرمت sidebar موقتاً خراب می‌شد (FOUC روی rerun).
+- **ریشه:** CSS سراسری به‌صورت عنصر `st.html` در main flow در هر run تزریق می‌شد؛ در `st.rerun()` بین پاک‌شدن/رندر مجدد DOM، CSS لحظه‌ای اعمال نمی‌شد. برند سایدبار هم المنت DOM تزریق‌شده بود که با rebuild سایدبار می‌توانست موقتاً حذف شود.
+- **فیکس:** `apply_global_styles()` در `ui/components.py` اکنون CSS را یک‌بار با `components.v1.html` (آرگومان ثابت) به `<head>` والد تزریق می‌کند (`#tf-global-css`) تا در rerunها پایدار بماند و FOUC ایجاد نشود؛ fallback به `st.html` غیر-style-only. برند سایدبار با اسکریپت idempotent + `MutationObserver` پایدار remount می‌شود.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff` ✅، `pytest tests/unit/ui/test_box_app.py tests/unit/ui/test_batch_app.py --no-cov -q` => **47 passed**. تأیید بصری پیکسل/پرش نیاز به بررسی دستی مرورگر دارد.
+
+### 2026-11-29 – Runnable Collection: table actions for Delete and Postman download
+
+- **درخواست:** در صفحه `Runnable Collection` دو ستون اضافه شود: حذف (همان اکشن delete from runnable collection) و دانلود فایل Postman (اگر فایل هست دانلود شود، اگر نیست پیام «فایلی وجود ندارد»).
+- **پیاده‌سازی:** `ui/box_app.py` در `_render_test_collection` جدول `st.dataframe` به `st.data_editor` با دو `ButtonColumn` تبدیل شد: `Delete` (کلید `box_tc_delete_btn`) و `Download Postman` (کلید `box_tc_download_btn`). مقدار سلول دانلود برای رکوردهای دارای collection «Download» و برای رکوردهای بدون collection «No file» است.
+- **رفتار:** کلیک Delete همان جریان قبلی را اجرا می‌کند (`delete_test_collection_record`، cleanup artifacts، حذف از نتایج Newman session-state، پیام موفقیت، rerun). کلیک Download روی رکورد دارای collection یک `st.download_button` با JSON مجموعه Postman زیر جدول نمایش می‌دهد؛ روی رکورد بدون collection پیام `No Postman file exists for this record.` نمایش داده می‌شود. دکمه حذف تکراری از بخش جزئیات پایین جدول حذف شد؛ جزئیات read-only باقی ماند.
+- **اعتبارسنجی:** `uv run python -m py_compile ui/box_app.py` ✅، `uv run ruff check ui/box_app.py` ✅، `uv run pytest tests/unit/ui/test_box_app.py tests/unit/ui/test_batch_app.py --no-cov -q` => **47 passed**.
+
+### 2026-11-29 – Test Records/Runnable Collection column order & filters
+
+- **Runnable Collection:** ترتیب ستون‌ها در `ui/box_app.py` به `Title, Source, Status, Has Postman, ID, Source Record, Delete, Download Postman, Batch/Run, Origin, Updated` تغییر کرد؛ `Title` با `TextColumn(width="medium")` کمی فشرده‌تر شد.
+- **Test Records:** فیلتر Source حذف شد و فقط رکوردهای `SINGLE_ISSUE_WIZARD` نمایش داده می‌شوند. ترتیب ستون‌ها به `Title, Status, Attempts, Has Postman, ID, Source, Updated, Add` تغییر کرد.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff` ✅، `pytest tests/unit/ui/test_box_app.py tests/unit/ui/test_batch_app.py --no-cov -q` => **47 passed**.
+
+### 2026-11-29 – Sidebar logo, favicon, and page title branding
+
+- **لوگو:** فایل `C:\agent\agents\logo\dotinLogo.png` به `ui/assets/dotin_logo.png` کپی شد.
+- **Favicon/page icon:** `st.set_page_config` در `ui/app.py`, `ui/batch_app.py`, `ui/box_app.py` به `page_icon=ui/assets/dotin_logo.png` تغییر کرد.
+- **Page title:** `TestFlow AI` به `Test Agent` تغییر کرد (`batch_app.py`: `Test Agent - Batch Tests`).
+- **Sidebar brand:** لوگوی inline SVG در `ui/components.py` با `<img>` دیتا-URI PNG جایگزین شد؛ کانتینر لوگو `background: transparent` شد؛ عنوان/زیرعنوان حفظ شد.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff` ✅ روی فایل‌های تغییر یافته.
+
+### 2026-11-29 – Persist Runnable Collection Newman runs
+
+- **درخواست:** ران‌هایی که در Runnable Collection انجام می‌شود ثبت/رکورد شوند (داخل new/Newman runs).
+- **پیاده‌سازی:** `ui/box_app.py` بعد از اجرای Newman، خلاصه اجرا را در `data/testcase_box/test_collection_runs/<UTC>/run_record.json` ذخیره می‌کند (`_save_test_collection_run_record`)؛ در رندر Runnable Collection اگر session-state نتیجه نداشت، آخرین رکورد از دیسک لود می‌شود. `ui/box_runs.py` بخش «Runnable Collection Newman runs» را به صفحه Newman Runs اضافه کرد و رکوردهای ذخیره‌شده را با خلاصه/دانلود آرتیفکت/گزارش HTML نمایش می‌دهد.
+- **محدودیت:** این رکوردها اجرای سبک Newman Collection هستند و در مدل BoxRunService/lease/gate ثبت نمی‌شوند؛ نمایش آن‌ها افزوده و جدا از تاریخچه BoxRun است.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff` ✅، `pytest tests/unit/ui/test_box_app.py tests/unit/ui/test_batch_app.py --no-cov -q` => **47 passed**.
+
+### 2026-11-29 – Newman Runs extra message & Runnable Collection column order
+
+- **Newman Runs:** پیام اضافه «There is no Box run yet...» فقط وقتی نمایش داده می‌شود که هیچ BoxRun و هیچ رکورد Runnable Collection Newman run وجود نداشته باشد؛ در غیر این صورت بخش collection runs نمایش داده می‌شود بدون پیام اضافی (`ui/box_runs.py`).
+- **Runnable Collection:** ستون‌های `Delete` و `Download Postman` به انتهای جدول منتقل شدند.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff` ✅، `pytest tests/unit/ui/test_box_app.py tests/unit/ui/test_batch_app.py --no-cov -q` => **47 passed**.
+
+### 2026-11-30 – Merge Newman run report into Newman Runs
+
+- **درخواست:** انتقال بخش «Newman run report» از صفحه Runnable Collection به Newman Runs و یکپارچهای کردن آن با بخش «Runnable Collection Newman runs».
+- **پیادهسازی:** در `ui/box_app.py` بلوک نمایش report مبتنی بر `_TC_RUN_RESULTS_KEY` / `_load_latest_test_collection_run_record()` از Runnable Collection حذف شد (ذخیرهٔ `run_record.json` و بهروزرسانی session-state هنگام اجرا باقی ماند). در `ui/box_runs.py` عنوان بخش `_render_collection_runs` به «Newman run report - Runnable Collection» تغییر یافت و جدول خلاصه با ستونهای `ID`، `Origin`، `Requests`، `Assertions`، `Failed assertions` گسترش یافت؛ caption آیتمها از «Failed» به «Failed assertions» تغییر کرد. بدین ترتیب تنها یک نمای report در Newman Runs وجود دارد.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff` ✅، `pytest tests/unit/testcase_box/test_test_collection_newman.py tests/unit/ui/test_box_app.py tests/unit/ui/test_batch_app.py --no-cov -q` => **49 passed**.
+
+### 2026-11-30 – Unified Newman Runs: non-destructive Runnable Collection migration
+
+- **درخواست:** ادغام Runnable Collection و Newman Runs در یک صفحهٔ واحد با تبهای `Collections` و `Run History`، بدون حذف، پنهانسازی، جایگزینی یا سادهسازی هیچیک از ستونها، جزئیات، اعمال یا دادههای موجود Runnable Collection.
+- **موجودی قبل از تغییر:** ۱۱ ستون اصلی (`Title`, `Source`, `Status`, `Has Postman`, `ID`, `Source Record`, `Batch/Run`, `Origin`, `Updated`, `Delete`, `Download Postman`)، اعمال Add/Delete/Download/Run All، انتخاب رکورد، نمایش JSON خام، نمایش Postman و کپی از Test Records بررسی شد.
+- **پیادهسازی در `ui/box_app.py`:**
+  - جدول به ۱۴ ستون با ترتیب دقیق `Title`, `Source`, `Status`, `Has Postman`, `ID`, `Source Record`, `Batch/Run`, `Origin`, `Updated`, `Last Run Status`, `Last Run At`, `Run`, `Delete`, `Download Postman` گسترش یافت؛ تمام ۱۱ ستون اولیه با همان منابع داده و رفتار باقی ماندند.
+  - `Last Run Status` و `Last Run At` صرفاً از آخرین اجرای Newmanِ ذخیرهشده بر اساس `id` پایدار کالکشن استخراج میشوند (`NOT RUN`/`PASS`/`FAIL`/`ERROR`/`SKIPPED`/`RUNNING`)؛ ستون `Status` مستقل و دستنخورده است و زمان اجرا از `Updated` کالکشن گرفته نمیشود.
+  - اجرای تکی `Run` از `_run_test_collection_with_newman(records, record_ids={id})` استفاده میکند، فقط کالکشن انتخابشده را اجرا میکند، نتیجه را همانند Run All در `run_record.json` ذخیره میکند، با قفل `_box_tc_run_inflight` از اجرای همزمان جلوگیری میکند و پس از اتمام rerun میکند.
+  - `_save_test_collection_run_record()` بهصورت additive فیلدهای `run_id`, `started_at`, `finished_at`, `duration_ms`, `error_kind`, `exit_code`, `skip_reason`, `errors`, `logs` را میافزاید؛ رکوردهای قدیمی بدون این فیلدها همچنان نمایش داده میشوند.
+  - بخش `Latest Newman Execution` به جزئیات اضافه شد و شناسه اجرا، وضعیت، زمان، مدت، آمار درخواست/ assertions، خطاها، دلیل رد و لاگها را تنها در صورت وجود نمایش میدهد. دکمهٔ `View Run Details` از callback برای تنظیم `st.session_state` قبل از instantiation تبها استفاده میکند تا خطای Streamlit هنگام تغییر وضعیت widget رخ ندهد.
+  - صفحهٔ `render_runs_page()` اکنون عنوان، چهار کارت خلاصه و تبهای `Collections` / `Run History` دارد؛ بدنهٔ اصلی `_render_test_collection()` بدون بازنویسی منطق تجاری در تب Collections قرار گرفت.
+- **پیادهسازی در `ui/box_runs.py`:** توابع `collection_run_root`, `load_collection_run_items`, `latest_collection_run_for_id`, `collection_run_state`, `format_collection_run_at` اضافه شدند؛ بارگذاری run_recordها یکپارچه شد و تمرکز `View Run Details` با کلید `_box_focus_collection_run` روی selectbox صفحهٔ Run History اعمال میشود.
+- **ناوبری و تست:** ورودی اضافی `Runnable Collection` از `ui/app.py` حذف شد؛ `tests/unit/ui/test_box_app.py` برای ۴ صفحه بهروز شد و `tests/unit/ui/test_unified_newman_runs.py` با ۱۰ تست برای ۱۴ ستون، تطابق بر اساس ID، زمانها، اجرای تکی، حفظ جزئیات، ناوبری و حذف غیرمخرب اضافه شد.
+- **چیدمان جدول:** از گزینههای بومی Streamlit (`width` بهصورت پیکسل، `row_height=36`, `pinned=True` فقط برای `Title`) استفاده شد؛ اسکرول افقی داخل جدول باقی ماند و هیچ DOM manipulation یا global CSS اضافهای اعمال نشد.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff check` ✅، `pytest tests/unit/ui/test_unified_newman_runs.py tests/unit/testcase_box/test_test_collection_newman.py tests/unit/ui/test_box_app.py tests/unit/ui/test_batch_app.py --no-cov -q` => **59 passed**. بررسی مرورگر در `http://localhost:8511/runs` صفحهٔ یگانه، تبها، اسکرول داخلی جدول، جزئیات اجرا، باز شدن Postman output و انتقال `View Run Details` به Run History را تأیید کرد.
+- **محدودیتهای فنیِ گزارششده:** `ButtonColumn` در Streamlit 1.64 فاقد `disabled` بومی است، بنابراین دکمهٔ `Run` برای ردیفهای بدون Postman با مقدار «—» و guard صریح محافظت میشود تا از اجرا جلوگیری شود؛ pinning بومی Streamlit فقط سمت چپ است، ازاینرو فقط ستون `Title` پین شد تا ترتیب دقیق ۱۴ ستون حفظ شود و ستونهای عمل در انتها قابلدسترس باقی بمانند.
+
+### 2026-11-30 — Newman run report: تعداد تستکیسهای PASS
+
+- **درخواست:** در جدول «Newman run report - Runnable Collection» علاوه بر ستون `PASS` سطح کالکشن، تعداد تستکیسهایی که واقعاً pass شدند هم نمایش داده شود.
+- **پیادهسازی:** در `ui/box_runs.py` توابع `passed_test_case_count_from_result` و `passed_test_case_count` اضافه شدند. شمارش از آرایهٔ `requests` در `result.json` همان آیتم انجام میشود: فقط درخواستی که `executed=true`، `skipped=false`، `completed=true`، دارای حداقل یک assertion غیر skipped، تمام assertionهای غیر skipped آن `passed=true` و فاقد خطای network/script باشد، بهعنوان تستکیس pass شمرده میشود. کیس بدون assertion (UNVERIFIED) و assertionهای skipped جزء شمارش نیستند.
+- **نمایش:** ستون `Passed test cases` بلافاصله بعد از `Requests` به جدول report اضافه شد؛ مقدار هر ردیف جمع آیتمهای همان ران است. اگر `result_json` وجود ندارد یا خواندنی نیست، بهجای عدد ۰ علامت «—» نشان داده میشود تا «اطلاع نداشتن» با «صفر pass» اشتباه نشود. در expander هر آیتم هم caption `Passed test cases: N` نمایش داده میشود. ستونها و معنای `PASS/FAIL/ERROR/SKIPPED` سطح کالکشن بدون تغییر ماندند.
+- **تستها:** `tests/unit/ui/test_unified_newman_runs.py` چهار تست جدید: pass/fail/skipped/no-assertion/skipped-assertion/error/incomplete، artifact ناموجود/خراب، ستون جدول و caption expander، و حالت «—».
+- **اعتبارسنجی:** `py_compile` ✅، `ruff check` ✅، `pytest tests/unit/ui/test_unified_newman_runs.py tests/unit/testcase_box/test_test_collection_newman.py tests/unit/ui/test_box_app.py tests/unit/ui/test_batch_app.py --no-cov -q` => **63 passed**.
+- **محدودیت:** شمارش تنها زمانی در دسترس است که `artifacts.result_json` ذخیره و قابل خواندن باشد؛ رانهای قدیمی بدون این artifact علامت «—» نشان میدهند. معیار، وضعیت تک-testcase است نه وضعیت کلی Newman و نه تعداد assertionها.
+
+### 2026-11-30 — محل تعریف متغیرهای Postman (مثل `{{businessId}}`)
+
+- **سوال:** مقدار ثابتی مانند `{{businessId}} = 45580` کجا باید تعریف شود؟
+- **پاسخ/مسیر:** متغیرهای `{{...}}` مربوط به Postman/Newmanاند و در فایل environment یا globals تعریف میشوند، نه در `.env` و نه در کالکشن. مسیر پیشفرض environment: `src/agents/test_case_generator/postmanEnv/dev.postman_environment.json` (`DEV_ENVIRONMENT_PATH` در `src/test_execution/newman/models.py:63`) و مسیر globals: `src/agents/test_case_generator/postmanEnv/workspace.postman_globals.json`. فایل `sandbox.postman_environment.json` فقط وقتی صریحاً بهعنوان environment پاس داده شود استفاده میشود.
+- **روش:** ورودی زیر را به آرایهٔ `values` در `dev.postman_environment.json` اضافه کنید (برای متغیر سراسری میشود همان ورودی در `workspace.postman_globals.json`):
+
+  ```json
+  {
+    "key": "businessId",
+    "value": "45580",
+    "type": "default",
+    "enabled": true
+  }
+  ```
+
+- **قواعد:** ترتیب مؤثر Postman `environment` بر `globals` مقدم است و درون هر فایل آخرین ورودی `enabled` برنده است (`profiles.py:_scope`, `preflight.py:_variables`). متغیر `token` استثنا است و مقدارش در زمان اجرا تزریق میشود، پس فایل خالی میماند. `base_url`/`base_url_vdi` هم باید در environment پر بمانند وگرنه preflight اجرا را رد میکند.
+- **اثر:** بعد از ویرایش، همان اجرای بعدی Newman/`Run` مقدار `{{businessId}}` را از فایل میخواند؛ تغییر کد یا ریاستارت لازم نیست. `.env` فقط تنظیمات LLM/Jira/refresh-token است و جای متغیرهای کالکشن نیست.
+- **مرجع:** `src/test_execution/newman/models.py:60-103`، `src/test_execution/newman/preflight.py:104-213`، `src/testcase_box/profiles.py:105-153`، `src/testcase_box/run_service.py:92-93`.
+
+### 2026-11-30 — Stopِ «Run all with Newman»
+
+- **درخواست:** کنار دکمهٔ `Run all with Newman` دکمهٔ `Stop` قرار بگیرد و اجرای در حال انجام قابلِ توقف باشد.
+- **محدودیتِ قبلی:** `Run all` بهصورت synchron در همان rerunِ Streamlit اجرا میشد و تا پایان، صفحه بلوکه میماند؛ دکمهای نمیتوانست در میانهٔ اجرا کلیک شود.
+- **پیادهسازی:**
+  - `ui/box_app.py:_run_test_collection_with_newman` اکنون `cancel_event` و `on_item` اختیاری میپذیرد. مسیر قدیمی (`cancel_event=None`) دقیقاً همان `engine.run(request)` و همان fake engineها را حفظ میکند. در مسیر قابلِ لغو، event قبل از token، قبل از هر کالکشن و داخل موتور (`engine.run(..., cancel_event=event)`) بررسی میشود.
+  - توقف قبل از شروع یا بین کالکشنها، کالکشنِ جاری و باقیمانده را با وضعیت `CANCELLED` ذخیره میکند. نتیجهٔ لغوشدهٔ خود موتور (`ERROR_PROCESS_CANCELLED`) هم به `CANCELLED` نمایش داده میشود. نتایج partial پس از هر آیتم در همان `run_record.json` نوشته میشوند.
+  - یک jobِ واحد در `ui/box_app.py` (_TC_RUN_JOBS/_TC_RUN_JOBS_LOCK) با thread daemon اجرا میشود؛ دومین `Run all` تا پایانِ jobِ جاری رد میشود.
+  - دکمهها در `st.fragment` با `run_every="1s"` فقط حینِ اجرا نمایش داده میشوند: `Run all` و `Stop` در `st.columns([1, 1, 3])` کنار هم، همراه progress و caption. `Stop` event را تنظیم میکند؛ fragment پس از اتمام نتایج را به `_TC_RUN_RESULTS_KEY` منتقل و پیام مناسب (stopped/failed/finished) را نشان میدهد.
+  - `render_runs_page()` نیز jobِ تمامشده را مصرف میکند تا اگر کاربر به تبِ `Run History` رفته بود، نتیجه گم نشود.
+  - `ui/box_runs.py`: `CANCELLED` به `_NEWMAN_RUN_STATES` و به جدول «Newman run report - Runnable Collection» اضافه شد. ستون `Status` (چرخهٔ عمر رکورد) و سایر ستونها تغییری نکردند.
+- **تستها:** چهار تست در `tests/unit/testcase_box/test_test_collection_newman.py` (توقف قبل از شروع، توقف میانه، نگاشت نتیجهٔ لغوشدهٔ موتور، رجیستری job/Stop) و پنج تست در `tests/unit/ui/test_unified_newman_runs.py` (وضعیت `CANCELLED`، شمارش آن در report، حضور/غیرفعالبودن دکمهها، کلیکِ Stop، کلیکِ Run All) اضافه شدند. مجموعهٔ هدف: **25 passed**.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff check` ✅، مشاهدهٔ صفحه در `http://localhost:8511/runs` ✅ (در عرض desktop دکمهها کنار هم؛ خطاهای کنسول مربوط به iframeِ reportهای قدیمی jQuery/DataTable است، نه کد صفحه). سرور تست متوقف شد.
+- **محدودیت:** توقف یک Newmanِ در حال اجرا از طریق `cancel_event` موتور است؛ فرآیند موقع خاتمهیافتهٔ درخواست جاری متوقف میشود، نه لزوماً در همان میلیثانیهٔ کلیک. progress تنها تا زمانیکه تبِ Collections باز است زنده میماند؛ نتیجهٔ نهایی حتی در تبِ دیگری هم ذخیره میشود. jobها در حافظهٔ پروسهاند (نه در DB) و پس از ریاستارتِ سرور، اجرای در حال انجام قابلِ ادامه نیست.
+
+### 2026-11-30 — تغییر نام و رنگ «Stop Running»
+
+- **درخواست:** دکمهٔ `Stop` به `Stop Running` تغییر نام دهد، قرمز باشد و سمت چپتر و نزدیکتر به `Run all with Newman` قرار بگیرد.
+- **پیادهسازی:**
+  - برچسب دکمه در `ui/box_app.py:_render_tc_run_controls` به `Stop Running` تغییر کرد؛ `key` همان `box_test_collection_stop_newman` و آیکون `:material/stop:` باقی ماند. تست مربوطه در `tests/unit/ui/test_unified_newman_runs.py` هم برچسب جدید را بررسی میکند.
+  - چیدمان از `st.columns([1, 1, 3])` به `st.columns([1.4, 1.1, 8], gap="small")` تغییر یافت. در عرض desktop دکمهٔ `Run all with Newman` حدود x=280 و `Stop Running` حدود x=435 قرار دارند (فاصلهٔ کمتر از قبل).
+  - Streamlit 1.64 پارامتر `danger` برای `st.button` ندارد و دکمه در DOM هیچ `aria-label`، `title` یا `data-widget-key` قابلِ selections نمدهد؛ تلاشهای CSS بر اساس آن صفتها و تزریق `<script>` معمولی (`st.html` پیشفرض) ناموفق بود. راهحل نهایی `st.html(..., unsafe_allow_javascript=True)` است با اسکریپتی محدود به تنها دکمهای که متنش شامل `Stop Running` است. اسکریپت با محافظ `window.__tcStopRunningStyler`_once نصب میشود و با بازهٔ 100ms رنگها را post-rerun دوباره اعمال میکند.
+  - رنگ актив: `#c62828` با متن سفید؛ رنگ non-active/disabled: `rgba(198, 40, 40, 0.25)` با متن `rgba(255, 255, 255, 0.7)`. هیچ CSS global یا override دیگری اضافه نشد و رفتار کلیک و AppTest دستنخورده است.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff check` ✅، `pytest tests/unit/ui/test_unified_newman_runs.py tests/unit/testcase_box/test_test_collection_newman.py -q --no-cov` => **25 passed**. در مرورگر `http://localhost:8511/runs` حالت idle (قرمزِ کم رنگ) و حالت active ساختگی موقتی (قرمزِ پررنگ) هر دو تأیید شدند، سپس active ساختگی به `_tc_job_state()` واقعی برگردانده شد. سرور تست متوقف شد.
+- **محدودیت:** رنگ قرمز به `unsafe_allow_javascript=True` وابسته است چون Streamlit دکمهٔ خطرناک native ندارد. اسکریپت فقط برچسب دکمه را هدف میگیرد؛ اگر برچسب دوباره تغییر کند، باید اسکریپت هم بهروزرسانی شود.
+
+### 2026-11-30 — نزدیکتر شدن «Stop Running» به «Run all with Newman»
+
+- **درخواست:** فاصلهٔ دو دکمه در حد تقریباً 3 اسپیس کم شود.
+- **تغییر:** چیدمان `ui/box_app.py:_render_tc_run_controls` از `st.columns([1.4, 1.1, 8], gap="small")` به `st.columns([1.38, 1.1, 8.52], gap=None)` تغییر یافت؛ وزن ستون اول طوری تنظیم شد که تقریباً برابر عرض دکمهٔ `Run all with Newman` باشد و فاصلهٔ اضافی حذف شود.
+- **نتیجهٔ مرورگر:** در عرض desktop دکمهٔ `Run all with Newman` در x≈280 با عرض 132 و `Stop Running` در x≈421–423 با عرض 113 قرار گرفت؛ فاصلهٔ قابلِ مشاهده حدود 9–11 پیکسل (حدود 3 اسپیس). رنگ قرمز و رفتار کلیک تغییری نکرد.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff check` ✅، همان **25 passed** ✅. سرور تست متوقف شد.
+
+### 2026-11-30 — فاصلهٔ یکاسپیسی «Stop Running»
+
+- **درخواست:** فاصلهٔ دو دکمه از حدود ۳ اسپیس به حدود ۱ اسپیس کاهش یابد.
+- **تغییر:** وزن ستونها در `ui/box_app.py:_render_tc_run_controls` از `[1.38, 1.1, 8.52]` به `[1.32, 1.1, 8.58]` تغییر یافت (`gap=None` باقی ماند) تا ستون اول تقریباً برابر عرض دکمهٔ `Run all with Newman` شود.
+- **نتیجهٔ مرورگر:** `Run all with Newman` در x=280 با عرض 132 و `Stop Running` در x=415 با عرض 113؛ فاصلهٔ visible حدود **3px** (یک اسپیس). رنگ قرمز و رفتار کلیک بدون تغییر است.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff check` ✅، **25 passed** ✅. سرور تست متوقف شد.
+
+### 2026-11-30 — جدا شدن Run History به منوی مستقل
+
+- **درخواست:** `Run History` بهعنوان منوی جداگانه در نوار کناری دیده شود و از داخل پوشهٔ `Newman Runs` حذف شود.
+- **تغییرات:**
+  - `ui/box_app.py:render_runs_page()` تبها را حذف کرد و فقط جدول `Runnable Collection` و خلاصهٔ اجراها را نشان میدهد.
+  - `ui/box_app.py:render_run_history_page()` جدایهای برای `box_runs.render_runs(DB_PATH)` ایجاد کرد؛ `ui/app.py` آنرا با `get_run_history_page()` بهعنوان صفحهٔ `/run-history` با عنوان `Run History` و آیکون `history` در `st.navigation` ثبت میکند.
+  - دکمهٔ `View Run Details` به `st.page_link(..., query_params={"run_id": ...})` تبدیل شد تا ناوبری حتی با رفرشهای مکرر فرگمنت `Run all` پایدار بماند؛ `render_run_history_page()` پارامتر `run_id` را یکبار مصرف کرده، `FOCUS_COLLECTION_RUN_KEY` را تنظیم و پارامتر را از URL حذف میکند.
+  - `_NEWMAN_TAB_KEY` و `_focus_newman_run_details` حذف شدند؛ تستها به جای تبدیل تب، پیوند صفحه و مصرف `run_id` را بررسی میکنند.
+- **نتیجهٔ مرورگر:** نوار کناری `Run History` را بهعنوان آیتم مستقل نشان میدهد؛ `/runs` هیچ تبید ندارد؛ کلیک روی منوی `Run History` به `/run-history` رفته و `Newman run report - Runnable Collection` را لود میکند. باز کردن `/run-history?run_id=...` اجرای موردنظر را انتخاب میکند و پارامتر از URL پاک میشود.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff check` ✅، `pytest ... -q --no-cov` => **27 passed** ✅.
+- **ملاحظه:** کلیک خودکار مرورگر روی پیوند داخل expander بهدلیل خارج از viewport بودن عنصر، موفق به ناوبری نشد؛ مسیر ناوبری توسط تستها و باز کردن مستقیم URL تأیید شد.
+
+### 2026-11-30 — ریشهیابی عدم اعمال فاصله و تغییر فونت به Calibri
+
+- **علت عدم اعمال تغییرات:** سرور در حال اجرای برنامه روی پورت `8501` ماژول `ui.box_app` را از قبل کش کرده بود و خطای `AttributeError: module 'ui.box_app' has no attribute 'get_run_history_page'` میداد؛ بنابراین نه جدایی `Run History` و نه تغییر فاصله در نمای کاربر اعمال نشده بود. کد روی دیسک درست بود. سرور مربوطه متوقف و مجدداً با کد جاری راهاندازی شد.
+- **فونت:** `.streamlit/config.toml` از `Inter` (بارگیری از Google Fonts) به `Calibri, Arial, sans-serif` تغییر یافت و متغیر `--font-family` در `ui/components.py` نیز به `"Calibri", Arial, sans-serif` شد تا CSS سفارشی، تم Streamlit را بازنویسی نکند. فونت کد (`JetBrains Mono`) بدون تغییر باقی ماند.
+- **تنظیم مجدد فاصله:** با Calibri عرض برچسب دکمهها حدود 3px کمتر شد و فاصلهٔ visible دوباره به 7px رسید؛ وزن ستونها در `ui/box_app.py:_render_tc_run_controls` از `[1.32, 1.1, 8.58]` به `[1.28, 1.1, 8.62]` تغییر یافت (`gap=None` ثابت).
+- **نتیجهٔ مرورگر در پورت 8501:** خطای کش برطرف شد؛ `Run all with Newman` در x=280 با عرض 129 و `Stop Running` در x=412 با عرض 110؛ فاصلهٔ visible دقیقاً **3px** (یک اسپیس). `font-family` محاسبهشده در `body` و دکمهها برابر `Calibri, Arial, sans-serif` است.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff check` ✅، **27 passed** ✅. سرور 8501 برای مشاهدهٔ تغییرات در حال اجرا باقی ماند.
+
+### 2026-11-30 — جدول result.json بهازای هر اجرا در Run History
+
+- **درخواست:** نمایش نتایج `result.json` بهصورت جدول برای هر اجرا، در قسمت Newman Run.
+- **تصمیم کاربر (از طریق صفحهٔ انتخاب):** محل نمایش = `Run History` (داخل expander هر اجرا)، سطح جزئیات = **یک ردیف بهازای هر تست کیس**.
+- **پیادهسازی در `ui/box_runs.py`:**
+  - `load_result_payload(item)` جداسازی خواندن `result.json`؛ `passed_test_case_count` حالا از آن استفاده میکند (رفتار قبل تغییری نکرد).
+  - `request_table_rows(result)` لیست `requests` را به ردیفهایی با ستونهای `#`، `Test case`، `Method`، `URL`، `HTTP`، `Time (ms)`، `Assertions`، `Result`، `Errors` و `Skip reason` تبدیل میکند.
+  - برچسب `Result` براساس پرچمهای `skipped` / `executed` / `completed`، خطاها و assertionها تعیین میشود: `PASS`، `FAIL`، `ERROR`، `UNVERIFIED`، `SKIPPED`، `NOT RUN`. شمارندهٔ assertion بهصورت `passed/effective` نمایش داده میشود و assertion های ردشده نادیده گرفته میشوند.
+  - داخل expander هر آیتم، بلافاصله بعد از `Passed test cases` و قبل از دکمههای دانلود، جدول native `st.dataframe` با `hide_index=True` و تنظیم عرض ستونها اضافه شد. اگر `result.json` نباشد یا قابلخواندن نباشد، جدولی اضافه نمیشود و پیام قبلی (`—`) پابرجاست.
+- **تستها:** سه تست جدید در `tests/unit/ui/test_unified_newman_runs.py` برای تبدیل ردیفها، نمایش جدول در صفحهٔ تاریخچه و عدم ایجاد جدول در نبود `result.json`. کمککنندهٔ `_request` با فیلدهای method/url/status/time/skip_reason گسترش یافت. مجموع: **30 passed** ✅.
+- **نتیجهٔ مرورگر:** بعد از باز کردن expander اجرای `#20` در `/run-history`، caption ِ `Test case results (from result.json)` و جدول مربوطه (22 ردیف) نمایش داده شد. سرور 8501 با کد جاری در حال اجراست.
+
+### 2026-11-30 — تثبیت نهایی فاصلهٔ «Stop Running»
+
+- **علت تکرار مشکل:** تنظیم وزن ستونها (`st.columns`) فاصلهٔ between دکمهها را به عرض ستون و فونت/زوم مرورگر وابسته میکرد؛ با تغییر viewport یا فونت، دوباره فاصله تغییر میکرد. تنظیم قبلی `[1.28, 1.1, 8.62]` کنار گذاشته شد.
+- **راهحل پایدار:** هر دو دکمه در یک `st.container(horizontal=True, width="content", gap=3, vertical_alignment="center")` قرار گرفتند و نوار progress در کانتی nr بعدی با `width="stretch"` قرار دارد. بدین ترتیب فاصله دقیقاً 3 پیکسل و مستقل از عرض صفحه، فونت و زوم است.
+- **نتیجهٔ مرورگر:** اندازهگیری در حالتهای `fill`، `mobile` (390px) و `desktop` (1440px) همواره فاصلهٔ **3px** داد: دکمهٔ اول عرض 129 و دوم عرض 110. رنگ قرمز و کلیدهای دکمهها تغییری نکردند.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff check` ✅، **30 passed** ✅. سرور 8501 با کد نهایی در حال اجراست.
+
+### 2026-11-30 — حذف فاصلهٔ باقیماندهٔ «Stop Running»
+
+- **بازخورد کاربر:** بعد از اندازهگیری مجدد، کاربر فاصلهٔ 3 پیکسلی را «خیلی زیاد» تشخیص داد؛ بنابراین تفسیر قبلی («یک فاصله» = 3px) رد شد.
+- **تغییر:** `gap` کانتی nr داخلی دکمهها از `3` به `0` تغییر یافت (`st.container(horizontal=True, width="content", gap=0, vertical_alignment="center")`). کانتی nr بیرونی و نوار progress دستنخورده ماندند.
+- **نتیجهٔ مرورگر:** اندازهگیری مجدد در `fill`، `mobile` و `desktop` فاصلهٔ **0px** داد (دکمهها کاملاً کنار هم، عرضها 129 و 110). استایل قرمز Disabled (`rgba(198, 40, 40, 0.25)`) همچنان اعمال میشود.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff check` ✅، **30 passed** ✅. سرور 8501 با کد جاری در حال اجراست.
+
+### 2026-11-30 — تغییر ستون هدف Batch Testing از «QC TEST» به «TEST»
+
+- **درخواست کاربر:** نام ستون بُرد در Jira تغییر کرده و معیار کشف Batch Testing باید بهجای `QC TEST` دنبال ستون `TEST` بگردد.
+- **پیادهسازی:** `src/batch_testing/discovery.py` → `EligibilityCriteria.column` پیشفرض `"TEST"`؛ docstring و پیام خطای «ستون یافت نشد» هم بهطور خودکار از همان فیلد میآیند. رفتار تطابق نام بدون حساسیت به حروف/فاصله (`normalize_name`) دستنخورده است (`Test` و ` TEST ` هم پذیرفته میشوند). شرطهای `status == "Manual Test"` و برچسب `backend` تغییری نکردند.
+- **سازگاری:** بچهای ذخیرهشده در SQLite منجمداند و `criteria.column` قدیمی آنها تغییر نمیکند؛ فقط کشف و ساخت بچهای جدید از پیشفرض جدید استفاده میکنند. متن توضیحی صفحه Batch Testing از `result.criteria` میآید، بنابراین بدون تغییر UI نام `TEST` نمایش داده میشود.
+- **بروزرسانیها:** تستهای `test_discovery.py` (فیxture بُرد، `normalize_name`، پیامها و خطاها)، `test_service.py`، `test_storage.py`، `test_executor.py` و مستند `docs/architecture/batch-testing.md`. رکورد تاریخی خط 196 عمداً دستنخورده ماند و این یادداشت جایگزین آن است.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff check` ✅؛ `test_discovery.py` + `test_service.py` + `test_storage.py` + `test_jira_agile.py` → **157 passed** ✅. اجرای کامل `tests/unit/batch_testing` دارای **41 شکست پیشین** در `test_executor.py` (خطاهای `PIPELINE_EXCEPTION` / `PIPELINE_STEP_FAILED` در step3) است که ارتباطی به این تغییر ندارند؛ آن فایل هیچ ارجاعی به کشف batch ندارد و تنها تغییر ما در آن یک رشتهٔ نام ستون در یک فیxture بود.
+
+### 2026-11-30 — فاصلهٔ نهایی «Stop Running»: سه اسپیس استاندارد
+
+- **بازخورد کاربر:** حالت چسبیده (`gap=0`) نامطلوب بود؛ فاصله باید **سه اسپیس** باشد و بهصورت استاندارد اعمال شود.
+- **تغییر:** `gap` کانتی nr داخلی دکمهها در `ui/box_app.py` از `0` به **`10`** پیکسل تنظیم شد (عرض اسپیس Calibri 14px حدود 3.2px، پس سه اسپیس ≈ 9.5px و گردشده به 10px). از پارامتر استاندارد `gap` کانتینر Streamlit استفاده شد، نه DOM/CSS سفارشی.
+- **نتیجهٔ مرورگر:** فاصلهٔ اندازهگیری شده دقیقاً **10px** و یکسان در `fill`، `mobile` (390px) و `desktop` (1440px)؛ عرض دکمهها 129 و 110 پیکسل و استایل قرمز دیزبلد پابرجاست.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff check` ✅، **30 passed** ✅. سرور 8501 کد جاری را سرو میکند.
+
+### 2026-12-01 — سایدبارِ مشترکِ Workflow و مصرفِ توکن در Batch Tests
+
+- **درخواست:** مانند Single-Issue Wizard، جریان پنجقدمی و میزان توکن مصرفی در سایدبارِ Batch Tests هم نمایش داده شود و هر دو صفحه از **یک کد منبع** استفاده کنند.
+- **منبعِ مشترک:** ماژولهای تازهٔ `ui/workflow_sidebar.py` (ناوبری، جدول توکن و ترکیب سایدبار) و `ui/usage_view.py` (برچسبها، قالببندی، جمع و ردیفِ «All steps»). ویزارد و بچ تنها وضعیت را به `render_workflow_sidebar()` میدهند؛ ثابتهای مصرف در `ui/workflow.py` حذف و از `ui/usage_view.py` وارد شدند تا جای تکرار نماند.
+- **ناوبریِ بچ:** چون Batch Tests خودش Steps 1–5 و Newman را اجرا میکند، دکمهها فقطخواندنی/غیرفعالاند. وضعیت هر قدم از دورترین مرحلهای که تلاشهای آخرِ بچ دیدهاند (`_PHASE_STEP`، `_batch_workflow_state`) مشتق میشود؛ پیشرفت و عنوانِ همان پنج مرحله نمایش داده میشود.
+- **توکنها:** `WorkflowState.usage` در `ExecutionOutcome.token_usage` ذخیره و در `execution_summary.json` نوشته میشود (در جدول SQLite ذخیره نمیشود). `TokenUsage.as_dict()` / `from_dict()` فقط اعدادِ گزارششدهٔ provider را میخواند و ورودی خراب را «not reported» میداند. `—`، `no calls` و `not reported` متمایز باقی ماندند و جمعِ عنوان expander فقط از اعداد واقعی است.
+- **سازگاری:** همان پیشوندِ کلید `workflow_sidebar_nav` استفاده شد تا CSS موجود اعمال شود؛ `status_badge(status)` در indicator ویزارد بازگردانده شد تا معنای نشانها حفظ گردد. تستهای کهنهٔ ویزارد (هدر `# Task ...` و رنگهای بنفش/آبی قدیمی) با رفتار فعلی Calibri/Kibana هماهنگ شدند.
+- **اعتبارسنجی:** `py_compile` ✅، `ruff check` ✅، تستهای هدفمند شامل ویزارد، بچ، توکن، Newman Runs/Run History، discovery/service/storage و تستِ توکنِ executor → **252 passed** ✅.
+- **نتیجهٔ مرورگر:** `/batch-testing` سایدبارِ `Workflow` پنج دکمهٔ غیرفعال، نوار پیشرفت و expanderِ `LLM token usage` را نشان میدهد؛ باز کردن expander توضیحِ «Provider-reported usage» و جدول را آشکار میکند. ویزارد همان ساختار را با دکمههای قابلکلیک و `Reset workflow` نشان میدهد. سرور 8501 با کد جاری در حال اجراست.
+

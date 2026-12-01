@@ -8,6 +8,7 @@ Jira، LLM یا Newmanِ واقعی‌ای صدا زده نمی‌شود. نکت
 
 from __future__ import annotations
 
+import json
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -101,14 +102,89 @@ class TestNavigation:
     def test_the_wizard_stays_the_default_page(self):
         app = AppTest.from_file(str(_REPO_ROOT / "ui" / "app.py"), default_timeout=120).run()
         assert not app.exception
-        assert app.title[0].value == "Test case generator"
+        assert app.title[0].value == "Single-Issue Wizard"
 
     def test_the_batch_page_opens_without_calling_jira(self, hosted):
         app = _page()
         assert not app.exception
-        assert app.title[0].value == "Batch testing"
+        assert app.title[0].value == "Batch Tests"
         assert app.session_state["batch_view"] == batch_app.VIEW_NEW
         assert "batch_load_boards" in _keys(app)
+
+
+class TestWorkflowSidebar:
+    def test_batch_shares_the_workflow_and_provider_reported_token_sidebar(
+        self, hosted, db, tmp_path
+    ):
+        """Batch Tests uses the wizard's sidebar and aggregates real reported usage."""
+        reported = {
+            "DEMO-1": {
+                "1": {
+                    "calls": 1,
+                    "prompt_tokens": 100,
+                    "completion_tokens": 10,
+                    "total_tokens": 110,
+                    "cached_tokens": 5,
+                },
+                "3": {
+                    "calls": 1,
+                    "prompt_tokens": 200,
+                    "completion_tokens": 20,
+                    "total_tokens": 220,
+                    "cached_tokens": None,
+                },
+            },
+            "DEMO-2": {
+                "1": {
+                    "calls": 1,
+                    "prompt_tokens": 50,
+                    "completion_tokens": 5,
+                    "total_tokens": 55,
+                    "cached_tokens": None,
+                },
+                "3": {
+                    "calls": 1,
+                    "prompt_tokens": 40,
+                    "completion_tokens": 4,
+                    "total_tokens": 44,
+                    "cached_tokens": None,
+                },
+            },
+        }
+        with BatchStore.open(db) as store:
+            batch_id = _batch(store, tmp_path)
+            batch = store.get_batch(batch_id)
+            for issue, usage in reported.items():
+                execution = store.create_execution(batch_id, issue, trigger=m.TRIGGER_INITIAL)
+                store.start_execution(execution.id)
+                directory = (
+                    Path(batch.artifact_root) / batch.id / issue / f"execution_{execution.attempt}"
+                )
+                directory.mkdir(parents=True)
+                (directory / "execution_summary.json").write_text(
+                    json.dumps({"token_usage": usage}), encoding="utf-8"
+                )
+                store.finish_execution(execution.id, m.EXEC_PASS, artifact_dir=str(directory))
+
+        app = _page(batch_app.VIEW_BATCH)
+
+        assert app.exception == []
+        assert [header.value for header in app.sidebar.subheader] == ["Workflow"]
+        assert app.sidebar.status[0].label == "LLM token usage · 429 tokens"
+        table = app.sidebar.dataframe[0].value
+        assert table.iloc[0]["Step"] == "Step 1"
+        assert table.iloc[0]["Total"] == "165"
+        assert table.iloc[-1]["Step"] == "All steps"
+        assert table.iloc[-1]["Total"] == "429"
+        nav = [
+            button
+            for button in app.sidebar.button
+            if button.key.startswith("workflow_sidebar_nav_")
+        ]
+        assert [button.key for button in nav] == [
+            f"workflow_sidebar_nav_{step}" for step in range(1, 6)
+        ]
+        assert all(button.disabled for button in nav)
 
 
 class TestBatchCreation:

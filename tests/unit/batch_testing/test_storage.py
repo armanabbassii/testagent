@@ -29,8 +29,8 @@ def _new_batch(keys=("DEMO-1", "DEMO-2"), **overrides) -> NewBatch:
         "board_id": 12340,
         "board_name": "Podium board",
         "board_type": "scrum",
-        "column_name": "QC Test",
-        "criteria": {"column": "QC TEST", "status": "Manual Test", "label": "backend"},
+        "column_name": "TEST",
+        "criteria": {"column": "TEST", "status": "Manual Test", "label": "backend"},
         "discovery": {
             "eligible": list(keys),
             "excluded": [{"key": "DEMO-9", "reasons": ["label 'backend' is missing"]}],

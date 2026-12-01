@@ -40,6 +40,7 @@ import json
 import sqlite3
 import threading
 from pathlib import Path
+from typing import Callable
 
 import pandas as pd
 import streamlit as st
@@ -102,6 +103,13 @@ from src.testcase_box.models import (
 )
 from src.testcase_box.storage import BoxStore
 from ui import box_runs
+from ui.box_runs import (
+    FOCUS_COLLECTION_RUN_KEY,
+    collection_run_state,
+    format_collection_run_at,
+    latest_collection_run_for_id,
+)
+from ui.components import apply_global_styles
 
 # پایگاهِ کتابخانه — همان پیش‌فرضِ BoxStore؛ تست‌ها این را به مسیرِ موقت می‌برند
 DB_PATH = DEFAULT_DB_PATH
@@ -110,8 +118,8 @@ BATCH_ROOT = DEFAULT_BATCH_ARTIFACT_ROOT
 
 _SECTION_KEY = "box_section"
 _SECTION_LIBRARY = "Library"
-_SECTION_TEST_LIBRARY = "Test Library"
-_SECTION_TEST_COLLECTION = "Test Collection"
+_SECTION_TEST_LIBRARY = "Test Records"
+_SECTION_TEST_COLLECTION = "Runnable Collection"
 _SECTION_IMPORT = "Import from Batch"
 _SECTION_RUN = "Run tests"
 _IMPORT_RUN_KEY = "box_import_run"
@@ -230,15 +238,72 @@ def _short(fingerprint: str | None) -> str:
 
 # ── صفحه ────────────────────────────────────────────────────────────────────
 def render_test_library_page() -> None:
+    apply_global_styles()
     _render_test_library(as_page=True)
 
 
 def render_test_collection_page() -> None:
+    apply_global_styles()
     _render_test_collection(as_page=True)
 
 
+def _render_newman_summary() -> None:
+    collections = []
+    if DB_PATH.exists():
+        try:
+            with BoxStore.open(DB_PATH) as store:
+                collections = store.list_test_collection_records(limit=300)
+        except (StorageError, sqlite3.Error):
+            collections = []
+    # The newest persisted item per collection id drives the summary.
+    latest_by_id: dict[int, dict] = {}
+    for item in box_runs.load_collection_run_items(DB_PATH):
+        key = item.get("id")
+        if isinstance(key, int) and key not in latest_by_id:
+            latest_by_id[key] = item
+    cards = st.columns(4)
+    cards[0].metric("Collections", len(collections))
+    cards[1].metric("With Postman", sum(1 for r in collections if r.collection))
+    cards[2].metric(
+        "Last run PASS",
+        sum(
+            1
+            for r in collections
+            if box_runs.collection_run_state(latest_by_id.get(r.id)) == "PASS"
+        ),
+    )
+    cards[3].metric(
+        "Last run FAIL / ERROR",
+        sum(
+            1
+            for r in collections
+            if box_runs.collection_run_state(latest_by_id.get(r.id)) in {"FAIL", "ERROR"}
+        ),
+    )
+
+
 def render_runs_page() -> None:
-    st.title("Runs", icon=":material/play_circle:")
+    apply_global_styles()
+    st.title("Newman Runs", icon=":material/play_circle:")
+    st.caption("Run and inspect Runnable Collections with Newman.")
+    # A Run All job may finish while another page is open; land its results and
+    # notice here so the Collections table shows them as soon as it is visible.
+    _tc_consume_finished_job()
+    _render_newman_summary()
+    _render_test_collection(as_page=False)
+
+
+def render_run_history_page() -> None:
+    # ``View Run Details`` links here with a run_id; consume it once so a later
+    # manual rerun does not override the user's own run selection.
+    run_id = st.query_params.get("run_id")
+    if run_id:
+        st.session_state[FOCUS_COLLECTION_RUN_KEY] = run_id
+        del st.query_params["run_id"]
+    apply_global_styles()
+    st.title("Run History", icon=":material/history:")
+    st.caption("Review persisted Newman executions and TestCase Box runs.")
+    _tc_consume_finished_job()
     box_runs.render_runs(DB_PATH)
 
 
@@ -306,13 +371,12 @@ def _render_empty_library() -> None:
 # ── Test Library ──────────────────────────────────────────────────────────────
 def _render_test_library(*, as_page: bool = False) -> None:
     if as_page:
-        st.title("Test Library", icon=":material/folder_open:")
+        st.title("Test Records", icon=":material/folder_open:")
     else:
-        st.subheader("Test Library", anchor=False)
+        st.subheader("Test Records", anchor=False)
     st.caption(
-        "Execution records from single-issue wizard runs (one record per run) and "
-        "Batch Testing executions. Records are stored in TestCase Box and are kept even "
-        "when Newman was not run."
+        "Execution records from single-issue wizard runs (one record per run). "
+        "Records are stored in TestCase Box and are kept even when Newman was not run."
     )
     if not DB_PATH.exists():
         st.info("No TestCase Box database exists yet.", icon=":material/inventory_2:")
@@ -321,33 +385,26 @@ def _render_test_library(*, as_page: bool = False) -> None:
         with BoxStore.open(DB_PATH) as store:
             records = store.list_test_library_records(limit=300)
     except (StorageError, sqlite3.Error) as exc:
-        st.error(f"Could not load Test Library ({type(exc).__name__}).", icon=":material/error:")
+        st.error(f"Could not load Test Records ({type(exc).__name__}).", icon=":material/error:")
         return
 
-    source_filter = st.multiselect(
-        "Source",
-        ["SINGLE_ISSUE_WIZARD", "BATCH_EXECUTION"],
-        default=["SINGLE_ISSUE_WIZARD", "BATCH_EXECUTION"],
-        key="box_test_library_sources",
-    )
     status_filter = st.text_input(
         "Status contains", key="box_test_library_status", placeholder="PASS, FAIL, ERROR, COMPLETED..."
     ).strip().upper()
     filtered = [
         r
         for r in records
-        if r.source_kind in set(source_filter)
+        if r.source_kind == "SINGLE_ISSUE_WIZARD"
         and (not status_filter or status_filter in str(r.status).upper())
     ]
     st.caption(f"Showing {len(filtered)} of {len(records)} records.")
     if not filtered:
-        st.info("No Test Library records match.", icon=":material/filter_alt_off:")
+        st.info("No Test Records match.", icon=":material/filter_alt_off:")
         return
 
     rows = []
     for r in filtered:
         summary = r.summary if isinstance(r.summary, dict) else {}
-        step_info = summary.get("issue_key") or summary.get("last_step") or summary.get("step") or ""
         attempt_or_seq = summary.get("attempt")
         if attempt_or_seq is None:
             steps = summary.get("steps")
@@ -357,58 +414,86 @@ def _render_test_library(*, as_page: bool = False) -> None:
                 attempt_or_seq = summary.get("sequence", "")
         rows.append(
             {
-                "Updated": r.updated_at,
-                "Source": r.source_kind,
-                "Status": r.status,
                 "Title": r.title,
-                "Issue/Step": step_info,
-                "Batch/Run": summary.get("batch_id") or summary.get("workflow_run_id") or "",
-                "Attempt/Steps": attempt_or_seq,
+                "Status": r.status,
+                "Attempts": attempt_or_seq,
                 "Has Postman": "Yes" if r.collection else "No",
                 "ID": r.id,
+                "Source": r.source_kind,
+                "Updated": r.updated_at,
+                "Add": "Add",
             }
         )
-    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True, key="box_test_library_table")
 
-    selected_id = st.selectbox(
-        "Record details",
-        options=[r.id for r in filtered],
-        format_func=lambda rid: next((f"#{r.id} {r.source_kind} {r.status} - {r.title}" for r in filtered if r.id == rid), str(rid)),
-        key="box_test_library_selected",
+    table_df = pd.DataFrame(rows)
+    disabled_cols = [c for c in table_df.columns if c != "Add"]
+    st.data_editor(
+        table_df,
+        hide_index=True,
+        use_container_width=True,
+        disabled=disabled_cols,
+        column_config={
+            "Title": st.column_config.TextColumn("Title", width="medium"),
+            "Add": st.column_config.ButtonColumn(
+                "Add",
+                help="Add this record to Runnable Collection",
+                key="box_test_library_add_btn",
+            ),
+        },
+        key="box_test_library_table",
     )
-    selected = next((r for r in filtered if r.id == selected_id), None)
-    if selected is None:
-        return
-    with st.container(border=True):
-        st.markdown(f"**#{selected.id} {selected.title}**")
-        st.caption(
-            f"{selected.source_kind} · {selected.status} · updated {selected.updated_at}"
-        )
-        action_cols = st.columns([1, 3])
-        with action_cols[0]:
-            if st.button(
-                "Add to Test Collection",
-                key=f"box_test_library_add_{selected.id}",
-            ):
-                try:
-                    with BoxStore.open(DB_PATH) as store:
-                        store.add_test_library_record_to_collection(selected.id)
-                    st.success("Copied to Test Collection.", icon=":material/library_add_check:")
-                except (StorageError, sqlite3.Error) as exc:
-                    st.error(
-                        f"Could not add to Test Collection ({type(exc).__name__}).",
-                        icon=":material/error:",
-                    )
-        st.json(selected.summary, expanded=False)
-        if selected.collection:
-            with st.expander("Postman output / collection", expanded=False):
-                st.json(selected.collection, expanded=False)
-        else:
-            st.caption("No Postman output captured for this record.")
+
+    pending_toast = st.session_state.pop("_box_test_library_add_toast", None)
+    if isinstance(pending_toast, str) and pending_toast:
+        st.toast(pending_toast, icon=":material/library_add_check:")
+
+    click = st.session_state.get("box_test_library_add_btn")
+    row_idx = None
+    if isinstance(click, dict):
+        raw_row = click.get("row")
+        try:
+            row_idx = int(raw_row)
+        except Exception:
+            row_idx = None
+
+    if row_idx is not None and 0 <= row_idx < len(filtered):
+        record_id = int(filtered[row_idx].id)
+        try:
+            with BoxStore.open(DB_PATH) as store:
+                store.add_test_library_record_to_collection(record_id)
+            st.session_state["_box_test_library_add_toast"] = "Added to Runnable Collection."
+            st.session_state.pop("box_test_library_add_btn", None)
+            st.session_state.pop("box_test_library_table", None)
+            st.rerun()
+        except (StorageError, sqlite3.Error) as exc:
+            st.error(
+                f"Could not add to Runnable Collection ({type(exc).__name__}).",
+                icon=":material/error:",
+            )
 
 
 # ── کتابخانه ────────────────────────────────────────────────────────────────
 _TC_RUN_RESULTS_KEY = "_box_test_collection_newman_results"
+_TC_RUN_INFLIGHT_KEY = "_box_tc_run_inflight"
+_TC_RUN_TRIGGER_KEY = "box_tc_run_btn"
+_TC_NOTICE_KEY = "_box_tc_notice"
+_TC_RUN_JOB_ID = "run_all"
+_TC_RUN_JOBS: dict[str, dict] = {}
+_TC_RUN_JOBS_LOCK = threading.Lock()
+_RUN_HISTORY_PAGE: st.Page | None = None
+
+
+def get_run_history_page() -> st.Page:
+    """Return the navigation page for run history, created inside a script run."""
+    global _RUN_HISTORY_PAGE
+    if _RUN_HISTORY_PAGE is None:
+        _RUN_HISTORY_PAGE = st.Page(
+            render_run_history_page,
+            title="Run History",
+            icon=":material/history:",
+            url_path="run-history",
+        )
+    return _RUN_HISTORY_PAGE
 
 
 def _cleanup_test_collection_artifacts(record_id: int) -> None:
@@ -438,18 +523,218 @@ def _cleanup_test_collection_artifacts(record_id: int) -> None:
             pass
 
 
-def _run_test_collection_with_newman(records) -> list[dict]:
-    """Run all Test Collection records that have a Postman collection with Newman."""
+def _tc_run_root() -> Path:
+    return DB_PATH.parent / "test_collection_runs"
+
+
+def _save_test_collection_run_record(run_root: Path, results: list[dict]) -> None:
     from datetime import UTC, datetime
 
+    saved_at = datetime.now(UTC).isoformat()
+    items = []
+    for item in results:
+        res = item.get("result")
+        stats = res.stats if res is not None else None
+        artifacts = res.artifacts if res is not None else None
+        message = item.get("message", "") or ""
+        status = item.get("status", "")
+        items.append(
+            {
+                "id": item.get("id"),
+                "title": item.get("title"),
+                "origin": item.get("origin"),
+                "status": status,
+                "message": message,
+                "stats": {
+                    "requests_executed": getattr(stats, "requests_executed", None),
+                    "assertions_total": getattr(stats, "assertions_total", None),
+                    "assertions_failed": getattr(stats, "assertions_failed", None),
+                } if stats is not None else None,
+                "artifacts": {
+                    "run_dir": getattr(artifacts, "run_dir", ""),
+                    "json_report": getattr(artifacts, "json_report", ""),
+                    "html_report": getattr(artifacts, "html_report", ""),
+                    "stdout_log": getattr(artifacts, "stdout_log", ""),
+                    "stderr_log": getattr(artifacts, "stderr_log", ""),
+                    "result_json": getattr(artifacts, "result_json", ""),
+                } if artifacts is not None else None,
+                # Additional execution details. They are additive: older run
+                # records without these fields keep rendering unchanged.
+                "run_id": run_root.name,
+                "started_at": getattr(res, "started_at", "") or saved_at,
+                "finished_at": getattr(res, "finished_at", "") or saved_at,
+                "duration_ms": getattr(res, "duration_ms", 0) or 0,
+                "error_kind": getattr(res, "error_kind", "") or "",
+                "exit_code": getattr(res, "exit_code", None),
+                "skip_reason": message if status == "SKIPPED" else "",
+                "errors": [message] if status in {"ERROR", "FAIL"} and message else [],
+                "logs": {
+                    "stdout": getattr(res, "stdout_tail", "") or "",
+                    "stderr": getattr(res, "stderr_tail", "") or "",
+                } if res is not None else None,
+            }
+        )
+    record = {
+        "schema": "test_collection_newman_run.v1",
+        "created_at": run_root.name,
+        "run_dir": str(run_root),
+        "items": items,
+    }
+    try:
+        run_root.mkdir(parents=True, exist_ok=True)
+        (run_root / "run_record.json").write_text(
+            json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
+def _load_test_collection_run_record(path: Path) -> list[dict] | None:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
+        return None
+    from types import SimpleNamespace
+
+    results: list[dict] = []
+    for item in raw["items"]:
+        if not isinstance(item, dict):
+            continue
+        stats_raw = item.get("stats")
+        art_raw = item.get("artifacts")
+        stats = SimpleNamespace(**stats_raw) if isinstance(stats_raw, dict) else None
+        artifacts = SimpleNamespace(**art_raw) if isinstance(art_raw, dict) else None
+        result_obj = SimpleNamespace(stats=stats, artifacts=artifacts) if (stats or artifacts) else None
+        results.append(
+            {
+                "id": item.get("id"),
+                "title": item.get("title", ""),
+                "origin": item.get("origin", ""),
+                "status": item.get("status", ""),
+                "message": item.get("message", ""),
+                "result": result_obj,
+            }
+        )
+    return results
+
+
+def _load_latest_test_collection_run_record() -> list[dict] | None:
+    root = _tc_run_root()
+    if not root.exists():
+        return None
+    candidates = sorted(root.glob("*/run_record.json"), reverse=True)
+    for p in candidates:
+        loaded = _load_test_collection_run_record(p)
+        if loaded is not None:
+            return loaded
+    return None
+
+
+def _run_test_collection_with_newman(
+    records,
+    *,
+    record_ids: set[int] | None = None,
+    cancel_event: threading.Event | None = None,
+    on_item: Callable[[list[dict], int, int], None] | None = None,
+) -> list[dict]:
+    """Run Runnable Collection records that have a Postman collection with Newman.
+
+    ``record_ids`` limits the run to the selected collections. Omitting it keeps
+    the original Run All semantics. ``cancel_event`` lets a background Run All
+    stop before the next collection and reaches the Newman engine for the
+    collection already in progress. ``on_item`` receives a snapshot after every
+    finished item; it is used only for progress reporting.
+    """
+    from datetime import UTC, datetime
+
+    from src.auth import AuthenticationError, TokenProvider
     from src.test_execution.newman import NewmanExecutionEngine, NewmanRunRequest
+    from src.test_execution.newman.models import ERROR_PROCESS_CANCELLED
+
+    if record_ids is not None:
+        records = [rec for rec in records if rec.id in record_ids]
+        if not records:
+            return []
 
     engine: NewmanExecutionEngine | None = None
     run_root = DB_PATH.parent / "test_collection_runs" / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     run_root.mkdir(parents=True, exist_ok=True)
     results: list[dict] = []
+    last_published = -1
+
+    def _cancelled(rec) -> dict:
+        origin_label = "postman" if getattr(rec, "origin", "") == "POSTMAN" else "test records"
+        return {
+            "id": rec.id,
+            "title": rec.title,
+            "origin": origin_label,
+            "status": "CANCELLED",
+            "message": "Stopped by user before this collection started.",
+            "result": None,
+        }
+
+    def _publish(*, force_save: bool = False) -> None:
+        nonlocal last_published
+        # Persist partial results while cancellable so a stopped run is never
+        # lost; normal runs keep the original single write at the end.
+        if cancel_event is not None or force_save:
+            _save_test_collection_run_record(run_root, list(results))
+        if on_item is not None and len(results) != last_published:
+            last_published = len(results)
+            on_item(list(results), len(results), len(records))
+
+    if cancel_event is not None and cancel_event.is_set():
+        results.extend(_cancelled(rec) for rec in records)
+        _publish(force_save=True)
+        return results
+
+    token: str | None = None
+    needs_token = any(isinstance(getattr(rec, "collection", None), dict) for rec in records)
+    if needs_token:
+        try:
+            token = TokenProvider().fetch().value
+        except AuthenticationError as exc:
+            for rec in records:
+                origin_label = (
+                    "postman" if getattr(rec, "origin", "") == "POSTMAN" else "test records"
+                )
+                if not isinstance(rec.collection, dict):
+                    results.append(
+                        {
+                            "id": rec.id,
+                            "title": rec.title,
+                            "origin": origin_label,
+                            "status": "SKIPPED",
+                            "message": "No Postman collection attached to this record.",
+                            "result": None,
+                        }
+                    )
+                else:
+                    results.append(
+                        {
+                            "id": rec.id,
+                            "title": rec.title,
+                            "origin": origin_label,
+                            "status": "ERROR",
+                            "message": f"Token refresh failed: {exc}",
+                            "result": None,
+                        }
+                    )
+            _publish(force_save=True)
+            return results
+        if cancel_event is not None and cancel_event.is_set():
+            results.extend(_cancelled(rec) for rec in records)
+            _publish(force_save=True)
+            return results
+
     for rec in records:
-        origin_label = "postman" if getattr(rec, "origin", "") == "POSTMAN" else "test library"
+        if cancel_event is not None and cancel_event.is_set():
+            results.append(_cancelled(rec))
+            _publish()
+            continue
+        origin_label = "postman" if getattr(rec, "origin", "") == "POSTMAN" else "test records"
         if not isinstance(rec.collection, dict):
             results.append(
                 {
@@ -461,6 +746,7 @@ def _run_test_collection_with_newman(records) -> list[dict]:
                     "result": None,
                 }
             )
+            _publish()
             continue
         item_dir = run_root / f"item_{rec.id}"
         item_dir.mkdir(parents=True, exist_ok=True)
@@ -472,14 +758,30 @@ def _run_test_collection_with_newman(records) -> list[dict]:
         try:
             if engine is None:
                 engine = NewmanExecutionEngine()
-            request = NewmanRunRequest.for_dev(collection_path, item_dir / "newman")
-            result = engine.run(request)
+            from dataclasses import replace
+
+            request = replace(
+                NewmanRunRequest.for_dev(collection_path, item_dir / "newman"),
+                access_token=token,
+            )
+            if cancel_event is not None:
+                result = engine.run(request, cancel_event=cancel_event)
+            else:
+                # Keep the original call signature for existing fake engines.
+                result = engine.run(request)
+            status = result.status
+            if (
+                cancel_event is not None
+                and cancel_event.is_set()
+                and getattr(result, "error_kind", "") == ERROR_PROCESS_CANCELLED
+            ):
+                status = "CANCELLED"
             results.append(
                 {
                     "id": rec.id,
                     "title": rec.title,
                     "origin": origin_label,
-                    "status": result.status,
+                    "status": status,
                     "message": result.error_message or "",
                     "result": result,
                 }
@@ -495,13 +797,223 @@ def _run_test_collection_with_newman(records) -> list[dict]:
                     "result": None,
                 }
             )
+        _publish()
+    _publish(force_save=True)
     return results
+
+
+def _tc_job_state() -> dict | None:
+    """Snapshot of the single background Run All job, if one exists."""
+    with _TC_RUN_JOBS_LOCK:
+        job = _TC_RUN_JOBS.get(_TC_RUN_JOB_ID)
+        return dict(job) if job is not None else None
+
+
+def _tc_start_run_job(records) -> bool:
+    """Start one cancellable Run All job; refuse a second concurrent job."""
+    from datetime import UTC, datetime
+
+    with _TC_RUN_JOBS_LOCK:
+        existing = _TC_RUN_JOBS.get(_TC_RUN_JOB_ID)
+        if existing is not None and not existing["done"]:
+            return False
+        event = threading.Event()
+        job = {
+            "event": event,
+            "thread": None,
+            "done": False,
+            "done_count": 0,
+            "total": len(records),
+            "results": None,
+            "error": "",
+            "stop_requested": False,
+            "started_at": datetime.now(UTC).isoformat(),
+            "finished_at": "",
+        }
+        _TC_RUN_JOBS[_TC_RUN_JOB_ID] = job
+
+    thread = threading.Thread(
+        target=_tc_run_worker,
+        args=(records, event),
+        name="box-collection-newman-run-all",
+        daemon=True,
+    )
+    with _TC_RUN_JOBS_LOCK:
+        job["thread"] = thread
+    thread.start()
+    return True
+
+
+def _tc_run_worker(records, event: threading.Event) -> None:
+    """Run Newman off the Streamlit thread and publish progress to the job."""
+    from datetime import UTC, datetime
+
+    def _progress(results: list[dict], done: int, total: int) -> None:
+        with _TC_RUN_JOBS_LOCK:
+            job = _TC_RUN_JOBS.get(_TC_RUN_JOB_ID)
+            if job is None:
+                return
+            job["done_count"] = done
+            job["total"] = total
+            job["results"] = list(results)
+
+    try:
+        results = _run_test_collection_with_newman(
+            records, cancel_event=event, on_item=_progress
+        )
+        with _TC_RUN_JOBS_LOCK:
+            job = _TC_RUN_JOBS.get(_TC_RUN_JOB_ID)
+            if job is not None:
+                job["results"] = results
+                job["done_count"] = len(results)
+                job["done"] = True
+                job["finished_at"] = datetime.now(UTC).isoformat()
+    except Exception as exc:  # noqa: BLE001
+        with _TC_RUN_JOBS_LOCK:
+            job = _TC_RUN_JOBS.get(_TC_RUN_JOB_ID)
+            if job is not None:
+                job["error"] = f"{type(exc).__name__}: {exc}"
+                job["done"] = True
+                job["finished_at"] = datetime.now(UTC).isoformat()
+
+
+def _tc_stop_run_job() -> bool:
+    """Request cancellation of the active Run All job."""
+    with _TC_RUN_JOBS_LOCK:
+        job = _TC_RUN_JOBS.get(_TC_RUN_JOB_ID)
+        if job is None or job["done"]:
+            return False
+        job["event"].set()
+        job["stop_requested"] = True
+        return True
+
+
+def _tc_consume_finished_job() -> bool:
+    """Move a finished job's results into session state; return True if consumed."""
+    with _TC_RUN_JOBS_LOCK:
+        job = _TC_RUN_JOBS.get(_TC_RUN_JOB_ID)
+        if job is None or not job["done"] or job.get("consumed"):
+            return False
+        job["consumed"] = True
+        _TC_RUN_JOBS.pop(_TC_RUN_JOB_ID, None)
+        results = job["results"]
+        error = job.get("error", "")
+        stopped = bool(job.get("stop_requested"))
+
+    if isinstance(results, list):
+        st.session_state[_TC_RUN_RESULTS_KEY] = results
+    if stopped:
+        st.session_state[_TC_NOTICE_KEY] = [
+            (
+                "warning",
+                "Run All stopped. Finished collections are shown; the rest were "
+                "marked CANCELLED.",
+            )
+        ]
+    elif error:
+        st.session_state[_TC_NOTICE_KEY] = [("error", f"Run All failed: {error}")]
+    else:
+        st.session_state[_TC_NOTICE_KEY] = [("success", "Run All finished.")]
+    return True
+
+
+def _render_tc_run_controls(records) -> None:
+    """Run/Stop controls plus live progress, refreshed by the caller's fragment."""
+    for kind, text in st.session_state.pop(_TC_NOTICE_KEY, []):
+        if kind == "warning":
+            st.warning(text, icon=":material/stop:")
+        elif kind == "error":
+            st.error(text, icon=":material/error:")
+        else:
+            st.success(text, icon=":material/check_circle:")
+
+    job = _tc_job_state()
+    if job is not None and job["done"]:
+        if _tc_consume_finished_job():
+            st.rerun()
+        return
+    active = job is not None
+    # Three standard spaces between the buttons (Calibri 14px space ~3.2px).
+    # A content-sized container keeps that gap fixed across viewport and zoom.
+    with st.container(horizontal=True, gap="small", vertical_alignment="center"):
+        with st.container(
+            horizontal=True,
+            gap=10,
+            vertical_alignment="center",
+            width="content",
+        ):
+            start = st.button(
+                "Run all with Newman",
+                key="box_test_collection_run_newman",
+                type="primary",
+                disabled=active,
+                help="Run every collection with a Postman artifact in the background.",
+            )
+            stop = st.button(
+                "Stop Running",
+                key="box_test_collection_stop_newman",
+                type="primary",
+                disabled=not active,
+                icon=":material/stop:",
+                help="Stop Running",
+            )
+        progress_slot = st.container(width="stretch")
+    if start and not active:
+        if _tc_start_run_job(records):
+            st.rerun()
+    if stop and active:
+        if _tc_stop_run_job():
+            st.rerun()
+    if active:
+        done = int(job.get("done_count", 0))
+        total = int(job.get("total", len(records)))
+        state = "Stopping..." if job.get("stop_requested") else f"Running {done} of {total}..."
+        progress_slot.progress(done / total if total else 0.0, text=state)
+        progress_slot.caption("Press Stop to cancel the current and remaining collections.")
+
+    # Native st.button has no danger colour. This script styles only the button
+    # labelled "Stop Running"; a timer re-applies it after Streamlit rerenders.
+    st.html(
+        """
+        <script>
+        (function () {
+          if (window.__tcStopRunningStyler) return;
+          window.__tcStopRunningStyler = true;
+          function paintStopRunning() {
+            const target = Array.from(document.querySelectorAll("button")).find(
+              (button) => (button.textContent || "").includes("Stop Running")
+            );
+            if (!target) return;
+            const values = target.disabled
+              ? {
+                  "background-color": "rgba(198, 40, 40, 0.25)",
+                  "border-color": "rgba(198, 40, 40, 0.35)",
+                  "color": "rgba(255, 255, 255, 0.7)",
+                }
+              : {
+                  "background-color": "#c62828",
+                  "border-color": "#c62828",
+                  "color": "#ffffff",
+                };
+            Object.entries(values).forEach(([name, value]) => {
+              if (target.style.getPropertyValue(name) !== value) {
+                target.style.setProperty(name, value, "important");
+              }
+            });
+          }
+          paintStopRunning();
+          window.setInterval(paintStopRunning, 100);
+        })();
+        </script>
+        """,
+        unsafe_allow_javascript=True,
+    )
 
 
 def _render_test_collection_newman_results(results: list[dict]) -> None:
     st.markdown("**Newman run report**")
     if not results:
-        st.info("No Test Collection items to run.")
+        st.info("No Runnable Collection items to run.")
         return
     rows = []
     for item in results:
@@ -566,14 +1078,20 @@ def _render_test_collection_newman_results(results: list[dict]) -> None:
                     st.components.v1.html(html, height=700, scrolling=True)
 
 
+def _has_postman_artifact(record) -> bool:
+    """A collection can only be run when a non-empty Postman artifact exists."""
+    collection = getattr(record, "collection", None)
+    return isinstance(collection, dict) and bool(collection)
+
+
 def _render_test_collection(*, as_page: bool = False) -> None:
     if as_page:
-        st.title("Test Collection", icon=":material/collections_bookmark:")
+        st.title("Runnable Collection", icon=":material/collections_bookmark:")
     else:
-        st.subheader("Test Collection", anchor=False)
+        st.subheader("Runnable Collection", anchor=False)
     st.caption(
-        "Items copied from Test Library or imported from a Postman collection. "
-        "Copying keeps the original Test Library record."
+        "Items copied from Test Records or imported from a Postman collection. "
+        "Copying keeps the original Test Records record."
     )
 
     with st.expander("Add Postman collection", expanded=False):
@@ -590,7 +1108,7 @@ def _render_test_collection(*, as_page: bool = False) -> None:
             value=default_title,
             key="box_test_collection_postman_title",
         )
-        if st.button("Add to Test Collection", key="box_test_collection_add_postman"):
+        if st.button("Add to Runnable Collection", key="box_test_collection_add_postman"):
             if uploaded is None:
                 st.error("Choose a Postman collection JSON file first.", icon=":material/error:")
             else:
@@ -607,7 +1125,7 @@ def _render_test_collection(*, as_page: bool = False) -> None:
                             summary={"filename": uploaded.name},
                             source_ref=f"postman:{uploaded.name}:{resolved_title}",
                         )
-                    st.success("Postman collection added to Test Collection.", icon=":material/library_add_check:")
+                    st.success("Postman collection added to Runnable Collection.", icon=":material/library_add_check:")
                     st.rerun()
                 except Exception as exc:  # noqa: BLE001
                     st.error(
@@ -617,7 +1135,7 @@ def _render_test_collection(*, as_page: bool = False) -> None:
 
     if not DB_PATH.exists():
         st.info(
-            "No Test Collection items yet. Add records from Test Library or import a Postman collection.",
+            "No Runnable Collection items yet. Add records from Test Records or import a Postman collection.",
             icon=":material/inventory_2:",
         )
         return
@@ -627,63 +1145,180 @@ def _render_test_collection(*, as_page: bool = False) -> None:
             records = store.list_test_collection_records(limit=300)
     except (StorageError, sqlite3.Error) as exc:
         st.error(
-            f"Could not load Test Collection ({type(exc).__name__}).",
+            f"Could not load Runnable Collection ({type(exc).__name__}).",
             icon=":material/error:",
         )
         return
 
     if not records:
         st.info(
-            "Test Collection is empty. Use 'Add to Test Collection' on a Test Library record, or import a Postman collection above.",
+            "Runnable Collection is empty. Use 'Add to Runnable Collection' on a Test Records record, or import a Postman collection above.",
             icon=":material/inventory_2:",
         )
         return
 
-    run_cols = st.columns([1, 3])
-    with run_cols[0]:
-        if st.button("Run all with Newman", key="box_test_collection_run_newman", type="primary"):
-            with st.spinner("Running Test Collection with Newman..."):
-                results = _run_test_collection_with_newman(records)
-            st.session_state[_TC_RUN_RESULTS_KEY] = results
+    # Run All is a background job so Stop stays clickable while Newman works.
+    # The fragment polls only while a job is active.
+    job = _tc_job_state()
+    st.fragment(
+        _render_tc_run_controls,
+        run_every="1s" if job is not None and not job["done"] else None,
+    )(records)
 
-    results = st.session_state.get(_TC_RUN_RESULTS_KEY)
-    if isinstance(results, list) and results:
-        _render_test_collection_newman_results(results)
-        st.divider()
+    # Latest executions are keyed by the stable collection id, never by title.
+    # The original Status column above remains the collection lifecycle status.
+    latest_runs = {
+        rec.id: latest_collection_run_for_id(DB_PATH, rec.id) for rec in records
+    }
 
     rows = []
     for r in records:
         summary = r.summary if isinstance(r.summary, dict) else {}
-        step_info = summary.get("issue_key") or summary.get("last_step") or summary.get("step") or ""
-        attempt_or_seq = summary.get("attempt")
-        if attempt_or_seq is None:
-            steps = summary.get("steps")
-            if isinstance(steps, dict) and steps:
-                attempt_or_seq = len(steps)
-            else:
-                attempt_or_seq = summary.get("sequence", "")
-        origin_label = "postman" if getattr(r, "origin", "") == "POSTMAN" else "test library"
+        origin_label = "postman" if getattr(r, "origin", "") == "POSTMAN" else "test records"
+        last_run = latest_runs.get(r.id)
         rows.append(
             {
-                "Updated": r.updated_at,
-                "Origin": origin_label,
+                "Title": r.title,
                 "Source": r.source_kind,
                 "Status": r.status,
-                "Title": r.title,
-                "Issue/Step": step_info,
-                "Batch/Run": summary.get("batch_id") or summary.get("workflow_run_id") or "",
-                "Attempt/Steps": attempt_or_seq,
                 "Has Postman": "Yes" if r.collection else "No",
-                "Source Record": r.source_record_id if r.source_record_id is not None else "",
                 "ID": r.id,
+                "Source Record": r.source_record_id if r.source_record_id is not None else "",
+                "Batch/Run": summary.get("batch_id") or summary.get("workflow_run_id") or "",
+                "Origin": origin_label,
+                "Updated": r.updated_at,
+                "Last Run Status": collection_run_state(last_run),
+                "Last Run At": format_collection_run_at(last_run),
+                "Run": "Run" if _has_postman_artifact(r) else "—",
+                "Delete": "Delete",
+                "Download Postman": "Download" if r.collection else "No file",
             }
         )
-    st.dataframe(
-        pd.DataFrame(rows),
+    table_df = pd.DataFrame(rows)
+    disabled_cols = [
+        col
+        for col in table_df.columns
+        if col not in {"Run", "Delete", "Download Postman"}
+    ]
+    # All 14 columns stay in the table; the container scrolls horizontally.
+    # Native pinned/width/row-height options avoid DOM or global CSS overrides.
+    st.data_editor(
+        table_df,
         hide_index=True,
         use_container_width=True,
+        disabled=disabled_cols,
+        row_height=36,
+        column_config={
+            "Title": st.column_config.TextColumn("Title", width=240, pinned=True),
+            "Source": st.column_config.TextColumn("Source", width=180),
+            "Status": st.column_config.TextColumn("Status", width=100),
+            "Has Postman": st.column_config.TextColumn("Has Postman", width=110),
+            "ID": st.column_config.TextColumn("ID", width=60),
+            "Source Record": st.column_config.TextColumn("Source Record", width=110),
+            "Batch/Run": st.column_config.TextColumn("Batch/Run", width=240),
+            "Origin": st.column_config.TextColumn("Origin", width=110),
+            "Updated": st.column_config.TextColumn("Updated", width=190),
+            "Last Run Status": st.column_config.TextColumn("Last Run Status", width=130),
+            "Last Run At": st.column_config.TextColumn("Last Run At", width=180),
+            "Run": st.column_config.ButtonColumn(
+                "Run",
+                help="Run only this collection with Newman.",
+                width=70,
+                key=_TC_RUN_TRIGGER_KEY,
+            ),
+            "Delete": st.column_config.ButtonColumn(
+                "Delete",
+                help="Delete this record from Runnable Collection.",
+                width=80,
+                key="box_tc_delete_btn",
+            ),
+            "Download Postman": st.column_config.ButtonColumn(
+                "Download Postman",
+                help="Download the Postman collection for this record.",
+                width=140,
+                key="box_tc_download_btn",
+            ),
+        },
         key="box_test_collection_table",
     )
+
+    del_trigger = st.session_state.get("box_tc_delete_btn")
+    dl_trigger = st.session_state.get("box_tc_download_btn")
+    run_trigger = st.session_state.get(_TC_RUN_TRIGGER_KEY)
+
+    # Process the individual Run action. It executes one collection, reusing
+    # the same Newman service and run-record persistence as Run All.
+    if isinstance(run_trigger, dict) and "row" in run_trigger:
+        row_idx = run_trigger.get("row")
+        st.session_state.pop(_TC_RUN_TRIGGER_KEY, None)
+        target = records[row_idx] if isinstance(row_idx, int) and 0 <= row_idx < len(records) else None
+        if target is not None:
+            if not _has_postman_artifact(target):
+                st.info(
+                    "No valid Postman artifact exists for this collection.",
+                    icon=":material/info:",
+                )
+            elif st.session_state.get(_TC_RUN_INFLIGHT_KEY) is not None:
+                st.info("A collection run is already in progress.", icon=":material/info:")
+            else:
+                st.session_state[_TC_RUN_INFLIGHT_KEY] = target.id
+                try:
+                    with st.spinner(f"Running collection #{target.id} with Newman..."):
+                        results = _run_test_collection_with_newman(
+                            [target], record_ids={target.id}
+                        )
+                    st.session_state[_TC_RUN_RESULTS_KEY] = results
+                finally:
+                    st.session_state.pop(_TC_RUN_INFLIGHT_KEY, None)
+                st.rerun()
+
+    # Process delete trigger
+    if isinstance(del_trigger, dict) and "row" in del_trigger:
+        row_idx = del_trigger.get("row")
+        if isinstance(row_idx, int) and 0 <= row_idx < len(records):
+            target = records[row_idx]
+            try:
+                with BoxStore.open(DB_PATH) as store:
+                    deleted = store.delete_test_collection_record(target.id)
+                if deleted:
+                    _cleanup_test_collection_artifacts(target.id)
+                    results_state = st.session_state.get(_TC_RUN_RESULTS_KEY)
+                    if isinstance(results_state, list):
+                        st.session_state[_TC_RUN_RESULTS_KEY] = [
+                            rr for rr in results_state if rr.get("id") != target.id
+                        ]
+                    st.session_state.pop("box_tc_delete_btn", None)
+                    st.session_state.pop("box_test_collection_table", None)
+                    st.success("Removed from Runnable Collection.", icon=":material/delete:")
+                    st.rerun()
+                else:
+                    st.warning("Record was not found.", icon=":material/warning:")
+            except (StorageError, sqlite3.Error) as exc:
+                st.error(
+                    f"Could not delete Runnable Collection record ({type(exc).__name__}).",
+                    icon=":material/error:",
+                )
+
+    # Process download trigger
+    if isinstance(dl_trigger, dict) and "row" in dl_trigger:
+        row_idx = dl_trigger.get("row")
+        if isinstance(row_idx, int) and 0 <= row_idx < len(records):
+            target = records[row_idx]
+            st.session_state.pop("box_tc_download_btn", None)
+            if target.collection:
+                payload = json.dumps(target.collection, ensure_ascii=False, indent=2)
+                fname = f"postman_collection_{target.id}.json"
+                st.download_button(
+                    f"Download Postman: #{target.id} {target.title}",
+                    data=payload,
+                    file_name=fname,
+                    mime="application/json",
+                    key=f"box_tc_dl_{target.id}_{row_idx}",
+                )
+            else:
+                st.info("No Postman file exists for this record.", icon=":material/info:")
+
+    st.caption("Use the Delete/Download Postman buttons in the table. Details below are read-only.")
 
     selected_id = st.selectbox(
         "Collection record details",
@@ -702,44 +1337,74 @@ def _render_test_collection(*, as_page: bool = False) -> None:
     if selected is None:
         return
     with st.container(border=True):
-        origin_label = "postman" if getattr(selected, "origin", "") == "POSTMAN" else "test library"
+        origin_label = "postman" if getattr(selected, "origin", "") == "POSTMAN" else "test records"
         st.markdown(f"**#{selected.id} {selected.title}**")
         src = f"source record #{selected.source_record_id}" if selected.source_record_id is not None else "imported postman collection"
         st.caption(
             f"{origin_label} ? {selected.source_kind} ? {selected.status} ? {src} ? updated {selected.updated_at}"
         )
-        del_cols = st.columns([1, 4])
-        with del_cols[0]:
-            if st.button(
-                "Delete from Test Collection",
-                key=f"box_test_collection_delete_{selected.id}",
-                type="secondary",
-            ):
-                try:
-                    with BoxStore.open(DB_PATH) as store:
-                        deleted = store.delete_test_collection_record(selected.id)
-                    if deleted:
-                        _cleanup_test_collection_artifacts(selected.id)
-                        results = st.session_state.get(_TC_RUN_RESULTS_KEY)
-                        if isinstance(results, list):
-                            st.session_state[_TC_RUN_RESULTS_KEY] = [
-                                r for r in results if r.get("id") != selected.id
-                            ]
-                        st.success("Removed from Test Collection.", icon=":material/delete:")
-                        st.rerun()
-                    else:
-                        st.warning("Record was not found.", icon=":material/warning:")
-                except (StorageError, sqlite3.Error) as exc:
-                    st.error(
-                        f"Could not delete Test Collection record ({type(exc).__name__}).",
-                        icon=":material/error:",
-                    )
         st.json(selected.summary, expanded=False)
         if selected.collection:
             with st.expander("Postman output / collection", expanded=False):
                 st.json(selected.collection, expanded=False)
         else:
             st.caption("No Postman output captured for this record.")
+
+        # Additive section: latest Newman execution, matched by collection id.
+        last_exec = latest_runs.get(selected.id)
+        with st.expander("Latest Newman Execution", expanded=False):
+            if not isinstance(last_exec, dict):
+                st.caption("No Newman execution recorded for this collection yet.")
+            else:
+                st.markdown(
+                    f"**Run ID:** {last_exec.get('run_id', '')}  \n"
+                    f"**Execution status:** {collection_run_state(last_exec)}  \n"
+                    f"**Executed at:** {format_collection_run_at(last_exec)}"
+                )
+                duration_ms = last_exec.get("duration_ms")
+                if duration_ms not in (None, ""):
+                    try:
+                        st.caption(f"Duration: {int(duration_ms) / 1000:.2f} s")
+                    except (TypeError, ValueError):
+                        pass
+                stats = last_exec.get("stats")
+                if isinstance(stats, dict) and stats:
+                    parts = []
+                    for label, key in (
+                        ("Requests executed", "requests_executed"),
+                        ("Requests skipped", "requests_skipped"),
+                        ("Assertions total", "assertions_total"),
+                        ("Assertions failed", "assertions_failed"),
+                    ):
+                        if stats.get(key) is not None:
+                            parts.append(f"{label}: {stats[key]}")
+                    if parts:
+                        st.caption(" | ".join(parts))
+                errors = last_exec.get("errors")
+                if isinstance(errors, list) and errors:
+                    st.caption("Errors:")
+                    for error in errors:
+                        st.write(f"- {error}")
+                skip_reason = last_exec.get("skip_reason")
+                if skip_reason:
+                    st.caption(f"Skip reason: {skip_reason}")
+                logs = last_exec.get("logs")
+                if isinstance(logs, dict):
+                    for label, key in (("stdout", "stdout"), ("stderr", "stderr")):
+                        log_text = logs.get(key) or ""
+                        if isinstance(log_text, str) and log_text.strip():
+                            with st.expander(f"{label} log", expanded=False):
+                                st.code(log_text, language="text")
+                st.page_link(
+                    get_run_history_page(),
+                    label="View Run Details",
+                    icon=":material/open_in_new:",
+                    query_params={
+                        "run_id": str(
+                            last_exec.get("run_id") or last_exec.get("created_at") or ""
+                        )
+                    },
+                )
 
 def _render_library(store: BoxStore) -> None:
     rows = library_rows(store)
@@ -1691,8 +2356,10 @@ def report_table(report) -> pd.DataFrame:
 
 
 def main() -> None:
-    st.set_page_config(page_title="TestCase Box", page_icon=":material/inventory_2:", layout="wide")
+    _logo = str(Path(__file__).resolve().parent / "assets" / "dotin_logo.png")
+    st.set_page_config(page_title="Test Agent", page_icon=_logo, layout="wide")
+    apply_global_styles()
     render()
 
 
-__all__ = ["BATCH_ROOT", "DB_PATH", "library_table", "preview_table", "render", "render_runs_page", "render_test_collection_page", "render_test_library_page", "report_table"]
+__all__ = ["BATCH_ROOT", "DB_PATH", "get_run_history_page", "library_table", "preview_table", "render", "render_run_history_page", "render_runs_page", "render_test_collection_page", "render_test_library_page", "report_table"]

@@ -208,12 +208,20 @@ class ExecutionOutcome:
     cases_total: int | None = None
     cases_executable: int | None = None
     cases_not_executed: int | None = None
+    # Token usage from the shared WorkflowState — persisted only in execution_summary.json.
+    token_usage: dict[str, dict[str, int | None]] = field(default_factory=dict)
     # توضیحی — در جدولِ executions ذخیره نمی‌شوند
     newman_executed: bool = False
     not_executed_reason: str = ""
     step_artifacts: dict[str, str] = field(default_factory=dict)
 
-    _NON_STORAGE = ("status", "newman_executed", "not_executed_reason", "step_artifacts")
+    _NON_STORAGE = (
+        "status",
+        "token_usage",
+        "newman_executed",
+        "not_executed_reason",
+        "step_artifacts",
+    )
 
     def storage_fields(self) -> dict[str, Any]:
         """آرگومان‌های BatchStore.finish_execution (به‌جز status)."""
@@ -1120,6 +1128,10 @@ class IssueExecutor:
         try:
             run = self._run_pipeline(state, before_step=gate)
         finally:
+            # همان منبعِ مصرفِ ویزارد — نه برآورد و not reported به عنوان ۰.
+            outcome.token_usage = {
+                str(step): usage.as_dict() for step, usage in state.usage.items()
+            }
             self._persist_steps(state, writer, outcome, secrets)
         outcome.task_source = _task_source(state, state.result(1), request.issue_key)
         if gate.runnability is not None:

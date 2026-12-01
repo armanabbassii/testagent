@@ -4,10 +4,10 @@ src/batch_testing/discovery.py — کشفِ issueهای واجدِ شرایطِ 
 issue واجدِ شرایط است فقط اگر هر سه شرط برقرار باشد (AND):
 
     1. status — statusِ آن دقیقاً «Manual Test» است؛
-    2. column — issue در ستونِ «QC TEST»ِ همین بُرد است: issue در بُرد است (فیلترِ
+    2. column — issue در ستونِ «TEST»ِ همین بُرد است: issue در بُرد است (فیلترِ
        بُرد + subQueryِ kanban) و statusش در پیکربندیِ بُرد
        (/board/{id}/configuration) به آن ستون نگاشت شده (نامِ ستون بدونِ حساسیت به
-       حروف و فاصله: «QC Test» هم قبول است)؛
+       حروف و فاصله: «Test» هم قبول است)؛
     3. label — برچسبِ دقیقِ «backend» را دارد (حساس به حروف).
 
 ستونِ یک issue در Jira فقط از نگاشتِ status→ستونِ پیکربندیِ بُرد می‌آید و به
@@ -50,7 +50,7 @@ CRITERIA = (CRITERION_STATUS, CRITERION_COLUMN, CRITERION_LABEL)
 
 @dataclass(frozen=True)
 class EligibilityCriteria:
-    column: str = "QC TEST"
+    column: str = "TEST"
     status: str = "Manual Test"
     label: str = "backend"
 

@@ -276,7 +276,7 @@ class TestJiraInput:
         app = self._fetch("https://jira.test/browse/DEMO-7")
 
         assert app.exception == []
-        assert app.text_area[0].value.startswith("# Task DEMO-7: Voucher details for admins")
+        assert app.text_area[0].value.startswith("Admins can see voucher details.")
         successes = " ".join(message.value for message in app.success)
         assert "Signed in to Jira as Test User" in successes
         assert "Issue DEMO-7 retrieved" in successes
@@ -287,7 +287,7 @@ class TestJiraInput:
 
         assert app.exception == []
         assert fakes.order == [1, 2, 3, 4, 5]
-        assert fakes.last(1)["task_description"].startswith("# Task DEMO-7:")
+        assert fakes.last(1)["task_description"].startswith("Admins can see voucher details.")
         assert app.session_state["workflow_state"].input_value("jira_issue") == "DEMO-7"
 
     def test_a_changed_key_blocks_running_until_it_is_fetched(self, fakes):
@@ -447,15 +447,15 @@ class TestExecutionButtonColours:
         assert len(styles) == 1
         assert execution_button_css(5).strip() in styles[0].proto.body.strip()
 
-    def test_run_step_is_blue_and_run_all_is_violet(self):
+    def test_run_step_and_run_all_share_the_theme_blue(self):
         from ui.components import execution_button_css
 
         css = execution_button_css(5)
         run_step, run_all = css.split(".st-key-workflow_run_all", 1)
         for step in range(1, 6):
             assert f".st-key-workflow_run_{step} button:not(:disabled)" in css
-        assert "#3B82F6" in run_step and "#7C3AED" not in run_step
-        assert "#7C3AED" in run_all
+        assert "#0077CC" in run_step and "#7C3AED" not in run_step
+        assert "#0077CC" in run_all and "#7C3AED" not in css
 
     def test_only_execution_buttons_are_targeted(self):
         from ui.components import execution_button_css

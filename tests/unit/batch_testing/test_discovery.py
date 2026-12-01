@@ -1,5 +1,5 @@
 """
-تست‌های کشفِ issueهای واجدِ شرایط — ستونِ QC TEST، statusِ Manual Test، برچسبِ
+تست‌های کشفِ issueهای واجدِ شرایط — ستونِ TEST، statusِ Manual Test، برچسبِ
 backend، عضویتِ واقعی در بُرد. روی Jiraِ ساختگی؛ هیچ نوشتنی در Jira نیست.
 """
 
@@ -61,7 +61,7 @@ def configuration(board_type: str = "scrum", columns=None, sub_query: str = "") 
             "columns": columns
             or [
                 {"name": "To Do", "statuses": [{"id": "1"}]},
-                {"name": "QC  Test ", "statuses": [{"id": "10518"}, {"id": "4"}]},
+                {"name": "  TEST  ", "statuses": [{"id": "10518"}, {"id": "4"}]},
             ]
         },
     }
@@ -94,7 +94,7 @@ def context(board_type: str = "scrum") -> BoardContext:
         board_type=board_type,
         filter_id="500",
         sub_query="",
-        column_name="QC Test",
+        column_name="TEST",
         column_status_ids=frozenset({"10518", "4"}),
         target_status_ids=frozenset({"10518"}),
         active_sprint_ids=(31,) if board_type == "scrum" else None,
@@ -102,12 +102,12 @@ def context(board_type: str = "scrum") -> BoardContext:
 
 
 class TestNormalizeName:
-    @pytest.mark.parametrize("name", ["QC TEST", "QC Test", "  qc   test ", "Qc\tTest"])
+    @pytest.mark.parametrize("name", ["TEST", "Test", "  test  ", "teST"])
     def test_case_and_spacing_do_not_matter(self, name):
-        assert normalize_name(name) == normalize_name("QC TEST")
+        assert normalize_name(name) == normalize_name("TEST")
 
     def test_different_words_do_not_match(self):
-        assert normalize_name("QC Tests") != normalize_name("QC TEST")
+        assert normalize_name("Tests") != normalize_name("TEST")
 
 
 class TestEvaluate:
@@ -130,7 +130,7 @@ class TestEvaluate:
             issue("DEMO-1", status=("999", "Manual Test")), context(), in_active_sprint=True
         )
 
-        assert candidate.reasons == ("status is not in the 'QC Test' column of this board",)
+        assert candidate.reasons == ("status is not in the 'TEST' column of this board",)
 
     def test_on_scrum_an_issue_outside_the_active_sprint_meeting_all_three_is_eligible(self):
         """ستون از نگاشتِ status→ستونِ بُرد می‌آید، نه از اسپرینت؛ اسپرینت شرط نیست."""
@@ -145,7 +145,7 @@ class TestEvaluate:
             issue("DEMO-1", status=("999", "Manual Test")), context(), in_active_sprint=True
         )
 
-        assert candidate.reasons == ("status is not in the 'QC Test' column of this board",)
+        assert candidate.reasons == ("status is not in the 'TEST' column of this board",)
         assert candidate.failed_criteria == ("column",)
 
     @pytest.mark.parametrize(
@@ -235,7 +235,7 @@ class TestResolveBoard:
     def test_the_column_is_found_by_normalised_name(self):
         ctx = resolve_board(client_for(server_for()), 7)
 
-        assert ctx.column_name == "QC  Test "
+        assert ctx.column_name == "  TEST  "
         assert ctx.column_status_ids == frozenset({"10518", "4"})
         assert ctx.target_status_ids == frozenset({"10518"})
         assert ctx.active_sprint_ids == (31,)
@@ -251,20 +251,20 @@ class TestResolveBoard:
     def test_a_board_without_the_column_is_an_error(self):
         server = server_for(columns=[{"name": "QC", "statuses": [{"id": "10518"}]}])
 
-        with pytest.raises(DiscoveryError, match="has no 'QC TEST' column"):
+        with pytest.raises(DiscoveryError, match="has no 'TEST' column"):
             resolve_board(client_for(server), 7)
 
     def test_two_matching_columns_are_ambiguous(self):
         columns = [
-            {"name": "QC Test", "statuses": [{"id": "10518"}]},
-            {"name": "qc test", "statuses": [{"id": "4"}]},
+            {"name": "TEST", "statuses": [{"id": "10518"}]},
+            {"name": "test", "statuses": [{"id": "4"}]},
         ]
 
         with pytest.raises(DiscoveryError, match="ambiguous"):
             resolve_board(client_for(server_for(columns=columns)), 7)
 
     def test_a_column_without_the_status_is_an_error(self):
-        columns = [{"name": "QC Test", "statuses": [{"id": "4"}]}]
+        columns = [{"name": "TEST", "statuses": [{"id": "4"}]}]
 
         with pytest.raises(DiscoveryError, match="does not contain the status 'Manual Test'"):
             resolve_board(client_for(server_for(columns=columns)), 7)

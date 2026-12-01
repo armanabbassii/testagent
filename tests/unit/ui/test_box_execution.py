@@ -161,12 +161,12 @@ class TestSections:
         app = AppTest.from_string(_PAGE, default_timeout=60).run()
         radio = app.radio(key="box_section")
         assert radio.value == "Library"
-        assert list(radio.options) == ["Library", "Import from Batch", "Run tests", "Runs"]
+        assert list(radio.options) == ["Library", "Import from Batch", "Run tests", "Newman Runs"]
         assert not app.exception
 
     def test_an_absent_library_is_never_created_by_viewing(self, tmp_path, monkeypatch):
         monkeypatch.setattr(box_app, "DB_PATH", tmp_path / "nothing" / "box.sqlite3")
-        for section in ("Run tests", "Runs"):
+        for section in ("Run tests", "Newman Runs"):
             app = _page(section)
             assert not app.exception
         assert not (tmp_path / "nothing").exists()
@@ -224,7 +224,7 @@ class TestNewRun:
         first, second = _cases(world, item(path="a"), item(path="b"))
         app, run_id = _start(world, [first.id, second.id])
         assert not app.exception
-        assert app.session_state["box_section"] == "Runs"
+        assert app.session_state["box_section"] == "Newman Runs"
         assert any(f"Run #{run_id} started" in s.value for s in app.success)
         runs = world["store"].list_runs()
         assert [r.id for r in runs] == [run_id] and runs[0].status == m.RUN_COMPLETED
@@ -257,7 +257,7 @@ class TestRuns:
         _register(world, FakeEngine([outcome(no_assertions=False), outcome()]))
         first, second = _cases(world, item(path="a"), item(path="b"))
         _, run_id = _start(world, [first.id, second.id])
-        app = _page("Runs")
+        app = _page("Newman Runs")
         assert not app.exception
         text = _texts(app)
         history = app.dataframe[0].value
@@ -280,7 +280,7 @@ class TestRuns:
         result = service.start(service.plan_new([case.id], RunProfile(HostIntent.NORMAL)))
         try:
             assert result.ok and started.wait(20)
-            app = _page("Runs")
+            app = _page("Newman Runs")
             assert any("RUNNING" in s.value for s in app.subheader)
             _button(app, "box_run_cancel_").click()
             app.run()
@@ -296,7 +296,7 @@ class TestRuns:
         (case,) = _cases(world, item(path="a"))
         _, source = _start(world, [case.id])
         world["store"].archive_case(case.id)
-        app = _page("Runs")
+        app = _page("Newman Runs")
         _button(app, f"box_rerun_prepare_{source}").click()
         app.run()
         assert "same pinned test case versions" in _texts(app)
@@ -320,7 +320,7 @@ class TestRuns:
                 {"key": "base_url_vdi", "value": "x"},
             ],
         )
-        app = _page("Runs")
+        app = _page("Newman Runs")
         _button(app, f"box_rerun_prepare_{source}").click()
         app.run()
         assert any("must be supplied there again" in w.value for w in app.warning)
@@ -341,7 +341,7 @@ class TestRecovery:
 
     def test_a_stale_run_is_recovered_through_the_gate(self, world):
         run_id = self._abandoned(world)
-        app = _page("Runs")
+        app = _page("Newman Runs")
         assert "There is no way to force recovery" in _texts(app)
         assert not [b for b in app.button if "force" in str(b.key).lower()]
         _button(app, f"box_recover_{run_id}_").click()
@@ -353,7 +353,7 @@ class TestRecovery:
 
     def test_recovery_is_refused_while_the_gate_is_held(self, world):
         run_id = self._abandoned(world)
-        app = _page("Runs")
+        app = _page("Newman Runs")
         with ExecutionGate(world["gate_dir"]).acquire("BATCH", "batch-hung"):
             _button(app, f"box_recover_{run_id}_").click()
             app.run()

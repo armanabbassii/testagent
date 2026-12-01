@@ -16,7 +16,9 @@ ui/box_runs.py — بخشِ اجرای TestCase Box در همان صفحه‌ی 
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -63,7 +65,92 @@ _TOKEN_KEY = "_box_run_token"
 _NOTICE_KEY = "_box_run_notice"
 _RUN_PICK_KEY = "box_runs_selected"
 _SECTION_KEY = "box_section"
-SECTION_RUNS = "Runs"
+SECTION_RUNS = "Newman Runs"
+
+# Newman execution states shown in the Collections table. They are independent
+# from the collection record lifecycle states shown in the Status column.
+_NEWMAN_RUN_STATES = {"PASS", "FAIL", "ERROR", "SKIPPED", "RUNNING", "CANCELLED"}
+_COLLECTION_RUNS_PICK_KEY = "box_collection_runs_pick"
+FOCUS_COLLECTION_RUN_KEY = "_box_focus_collection_run"
+
+
+def collection_run_root(db_path: Path) -> Path:
+    """Directory holding persisted Runnable Collection Newman run records."""
+    return db_path.parent / "test_collection_runs"
+
+
+def load_collection_run_items(db_path: Path) -> list[dict]:
+    """Flatten persisted Newman run items, newest run first.
+
+    Items are matched to collections by their stable ``id`` only. Run metadata
+    (``run_id``, ``run_dir``, ``created_at``) is copied onto each item so the
+    table and the details section can show the latest execution without ever
+    comparing titles.
+    """
+    root = collection_run_root(db_path)
+    if not root.exists():
+        return []
+    items: list[dict] = []
+    for fp in sorted(root.glob("*/run_record.json"), reverse=True):
+        try:
+            raw = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
+            continue
+        run_id = str(raw.get("created_at") or fp.parent.name)
+        for item in raw["items"]:
+            if not isinstance(item, dict):
+                continue
+            enriched = dict(item)
+            enriched.setdefault("run_id", run_id)
+            enriched.setdefault("run_dir", str(raw.get("run_dir") or fp.parent))
+            enriched.setdefault("created_at", run_id)
+            items.append(enriched)
+    return items
+
+
+def latest_collection_run_for_id(db_path: Path, record_id: int) -> dict | None:
+    """Latest persisted Newman execution for a collection id, or None."""
+    for item in load_collection_run_items(db_path):
+        if item.get("id") == record_id:
+            return item
+    return None
+
+
+def collection_run_state(item: dict | None) -> str:
+    """Stable display state for the Last Run Status column."""
+    if not isinstance(item, dict):
+        return "NOT RUN"
+    status = str(item.get("status") or "")
+    return status if status in _NEWMAN_RUN_STATES else "NOT RUN"
+
+
+def format_collection_run_at(item: dict | None) -> str:
+    """Readable timestamp of a persisted execution, preserving its timezone."""
+    if not isinstance(item, dict):
+        return "—"
+    raw = (
+        item.get("finished_at")
+        or item.get("started_at")
+        or item.get("created_at")
+        or ""
+    )
+    if not isinstance(raw, str) or not raw.strip():
+        return "—"
+    raw = raw.strip()
+    parsed: datetime | None = None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            parsed = datetime.strptime(raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+        except ValueError:
+            parsed = None
+    if parsed is None:
+        return raw
+    rendered = parsed.strftime("%Y-%m-%d %H:%M:%S %Z").strip()
+    return rendered or raw
 
 
 def _result_label(row: UnitRow) -> str:
@@ -364,11 +451,286 @@ def _history(store: BoxStore, runs) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _load_collection_run_records(db_path: Path) -> list[dict]:
+    root = collection_run_root(db_path)
+    if not root.exists():
+        return []
+    records = []
+    for fp in sorted(root.glob("*/run_record.json"), reverse=True):
+        try:
+            raw = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
+            continue
+        raw.setdefault("run_id", str(raw.get("created_at") or fp.parent.name))
+        records.append(raw)
+    return records
+
+
+def passed_test_case_count_from_result(result: dict) -> int | None:
+    """Count executed test cases whose non-skipped assertions all passed.
+
+    A case from a normalized Newman ``result.json`` counts as passed only when
+    its request was executed, was not skipped, completed, has at least one
+    non-skipped assertion, every non-skipped assertion passed and the request
+    has no network/script errors. Requests without effective assertions are
+    UNVERIFIED, not PASS. ``None`` means the payload has no usable request list.
+    """
+    if not isinstance(result, dict):
+        return None
+    requests = result.get("requests")
+    if not isinstance(requests, list):
+        return None
+    count = 0
+    for request in requests:
+        if not isinstance(request, dict):
+            continue
+        if not request.get("executed") or request.get("skipped"):
+            continue
+        if "completed" in request and not request.get("completed"):
+            continue
+        if request.get("errors"):
+            continue
+        assertions = request.get("assertions")
+        if not isinstance(assertions, list):
+            continue
+        effective = [
+            assertion
+            for assertion in assertions
+            if isinstance(assertion, dict) and not assertion.get("skipped")
+        ]
+        if not effective:
+            continue
+        if all(assertion.get("passed") is True for assertion in effective):
+            count += 1
+    return count
+
+
+def load_result_payload(item: dict) -> dict | None:
+    """Read an item's normalized ``result.json``; ``None`` if unusable."""
+    if not isinstance(item, dict):
+        return None
+    artifacts = item.get("artifacts")
+    if not isinstance(artifacts, dict):
+        return None
+    path = artifacts.get("result_json")
+    if not path:
+        return None
+    try:
+        result = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError):
+        return None
+    return result if isinstance(result, dict) else None
+
+
+def passed_test_case_count(item: dict) -> int | None:
+    """Read the passed test case count from an item's ``result.json`` artifact.
+
+    Returns ``None`` when the artifact is absent, unreadable or malformed so
+    the report can show a dash instead of misleading zero.
+    """
+    return passed_test_case_count_from_result(load_result_payload(item))
+
+
+def request_table_rows(result: dict | None) -> list[dict]:
+    """Flatten ``result.json`` requests into one row per test case.
+
+    The row keeps the original request details and derives a stable result
+    label from executed/skipped/completed flags, errors and assertions.
+    """
+    if not isinstance(result, dict):
+        return []
+    requests = result.get("requests")
+    if not isinstance(requests, list):
+        return []
+    rows: list[dict] = []
+    for position, request in enumerate(requests, start=1):
+        if not isinstance(request, dict):
+            continue
+        assertions = request.get("assertions")
+        effective = [
+            assertion
+            for assertion in (assertions if isinstance(assertions, list) else [])
+            if isinstance(assertion, dict) and not assertion.get("skipped")
+        ]
+        passed_n = sum(1 for a in effective if a.get("passed") is True)
+        failed_n = len(effective) - passed_n
+        errors = request.get("errors")
+        error_parts = (
+            [str(error) for error in errors if error]
+            if isinstance(errors, list)
+            else [str(errors)]
+        )
+        error_text = " | ".join(error_parts)
+        if request.get("skipped"):
+            state = "SKIPPED"
+        elif not request.get("executed") or request.get("completed") is False:
+            state = "NOT RUN"
+        elif error_text:
+            state = "ERROR"
+        elif not effective:
+            state = "UNVERIFIED"
+        elif failed_n:
+            state = "FAIL"
+        else:
+            state = "PASS"
+        status_code = request.get("status_code")
+        status_text = request.get("status_text") or ""
+        rows.append(
+            {
+                "#": position,
+                "Test case": str(request.get("name") or ""),
+                "Method": str(request.get("method") or ""),
+                "URL": str(request.get("url") or ""),
+                "HTTP": (
+                    f"{status_code} {status_text}".strip()
+                    if status_code is not None
+                    else "—"
+                ),
+                "Time (ms)": request.get("response_time_ms")
+                if request.get("response_time_ms") is not None
+                else "—",
+                "Assertions": f"{passed_n}/{len(effective)}" if effective else "—",
+                "Result": state,
+                "Errors": error_text or "—",
+                "Skip reason": str(request.get("skip_reason") or ""),
+            }
+        )
+    return rows
+
+
+def _render_collection_runs(db_path: Path) -> int:
+    records = _load_collection_run_records(db_path)
+    if not records:
+        return 0
+    st.divider()
+    st.subheader("Newman run report - Runnable Collection")
+    rows = []
+    for rec in records[:50]:
+        items = rec.get("items", [])
+        statuses = [str(i.get("status", "")) for i in items if isinstance(i, dict)]
+        stats = [
+            i.get("stats", {})
+            for i in items
+            if isinstance(i, dict) and isinstance(i.get("stats"), dict)
+        ]
+        passed_counts = [
+            passed_test_case_count(i) for i in items if isinstance(i, dict)
+        ]
+        known_passed = [count for count in passed_counts if count is not None]
+        passed_cell = sum(known_passed) if known_passed else "—"
+        rows.append(
+            {
+                "Run": rec.get("created_at", ""),
+                "ID": ", ".join(str(i.get("id", "")) for i in items if isinstance(i, dict)),
+                "Origin": ", ".join(sorted({str(i.get("origin", "")) for i in items if isinstance(i, dict) and i.get("origin")})),
+                "Items": len(items),
+                "Requests": sum(int(s.get("requests_executed") or 0) for s in stats),
+                "Passed test cases": passed_cell,
+                "Assertions": sum(int(s.get("assertions_total") or 0) for s in stats),
+                "Failed assertions": sum(int(s.get("assertions_failed") or 0) for s in stats),
+                "PASS": sum(1 for s in statuses if s == "PASS"),
+                "FAIL": sum(1 for s in statuses if s == "FAIL"),
+                "ERROR": sum(1 for s in statuses if s == "ERROR"),
+                "SKIPPED": sum(1 for s in statuses if s == "SKIPPED"),
+                "CANCELLED": sum(1 for s in statuses if s == "CANCELLED"),
+            }
+        )
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    labels = [f"{r.get('created_at','')} ({len(r.get('items',[]))} items)" for r in records[:50]]
+    # A "View Run Details" action in the Collections tab can focus a specific run.
+    focus_run_id = st.session_state.pop(FOCUS_COLLECTION_RUN_KEY, None)
+    if focus_run_id:
+        for pos, candidate in enumerate(records[:50]):
+            if str(candidate.get("run_id") or candidate.get("created_at") or "") == str(focus_run_id):
+                st.session_state[_COLLECTION_RUNS_PICK_KEY] = labels[pos]
+                break
+    pick = st.selectbox("Collection run", labels, key=_COLLECTION_RUNS_PICK_KEY)
+    idx = labels.index(pick) if pick in labels else 0
+    rec = records[idx]
+    for item in rec.get("items", []):
+        if not isinstance(item, dict):
+            continue
+        status = item.get("status", "")
+        title = f"#{item.get('id','')} {item.get('origin','')} - {item.get('title','')} [{status}]"
+        with st.expander(title, expanded=False):
+            msg = item.get("message", "")
+            if msg:
+                st.caption(msg)
+            stats = item.get("stats") if isinstance(item.get("stats"), dict) else {}
+            if stats:
+                st.caption(
+                    f"Requests: {stats.get('requests_executed','')} | "
+                    f"Assertions: {stats.get('assertions_total','')} | "
+                    f"Failed assertions: {stats.get('assertions_failed','')}"
+                )
+            passed = passed_test_case_count(item)
+            if passed is not None:
+                st.caption(f"Passed test cases: {passed}")
+            result_rows = request_table_rows(load_result_payload(item))
+            if result_rows:
+                st.caption("Test case results (from result.json)")
+                st.dataframe(
+                    pd.DataFrame(result_rows),
+                    hide_index=True,
+                    width="stretch",
+                    column_config={
+                        "#": st.column_config.NumberColumn("#", width="small"),
+                        "Test case": st.column_config.TextColumn("Test case", width="large"),
+                        "Method": st.column_config.TextColumn("Method", width="small"),
+                        "URL": st.column_config.TextColumn("URL", width="large"),
+                        "HTTP": st.column_config.TextColumn("HTTP", width="small"),
+                        "Time (ms)": st.column_config.NumberColumn("Time (ms)", width="small"),
+                        "Assertions": st.column_config.TextColumn("Assertions", width="small"),
+                        "Result": st.column_config.TextColumn("Result", width="small"),
+                        "Errors": st.column_config.TextColumn("Errors", width="medium"),
+                        "Skip reason": st.column_config.TextColumn("Skip reason", width="medium"),
+                    },
+                )
+            artifacts = item.get("artifacts") if isinstance(item.get("artifacts"), dict) else {}
+            for attr, name, mime in (
+                ("html_report", "newman-report.html", "text/html"),
+                ("json_report", "newman-report.json", "application/json"),
+                ("stdout_log", "stdout.log", "text/plain"),
+                ("stderr_log", "stderr.log", "text/plain"),
+                ("result_json", "result.json", "application/json"),
+            ):
+                path_str = artifacts.get(attr, "")
+                if not path_str:
+                    continue
+                ap = Path(path_str)
+                if not ap.is_file():
+                    continue
+                try:
+                    data = ap.read_bytes()
+                except OSError:
+                    continue
+                st.download_button(
+                    f"Download {name}",
+                    data=data,
+                    file_name=f"collection_run_{item.get('id','')}_{name}",
+                    mime=mime,
+                    key=f"box_cr_dl_{rec.get('created_at','')}_{item.get('id','')}_{attr}",
+                )
+            html_path = Path(artifacts.get("html_report", "") or "")
+            if html_path.is_file():
+                try:
+                    html = html_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    html = ""
+                if html:
+                    st.components.v1.html(html, height=700, scrolling=True)
+    return len(records)
+
+
 def render_runs(db_path: Path) -> None:
-    slot = st.empty()  # پیام پس از fragment پُر می‌شود (نگاه کنید به _show_notice)
+    slot = st.empty()
     if not db_path.exists():
         _show_notice(slot)
-        st.info("There is no run yet.", icon=":material/info:")
+        collection_count = _render_collection_runs(db_path)
+        if collection_count == 0:
+            st.info("There is no run yet.", icon=":material/info:")
         return
     svc = service(db_path)
     try:
@@ -379,10 +741,13 @@ def render_runs(db_path: Path) -> None:
     except (StorageError, sqlite3.Error) as exc:
         _show_notice(slot)
         _storage_error(exc)
+        _render_collection_runs(db_path)
         return
     if not runs:
         _show_notice(slot)
-        st.info("There is no run yet. Start one in the Run tests section.", icon=":material/info:")
+        collection_count = _render_collection_runs(db_path)
+        if collection_count == 0:
+            st.info("There is no run yet.", icon=":material/info:")
         return
     st.subheader("Run history")
     st.dataframe(history, hide_index=True, width="stretch")
@@ -397,6 +762,7 @@ def render_runs(db_path: Path) -> None:
         svc.job is not None and svc.job.running and svc.job.run_id == run.id
     )
     st.fragment(_render_details, run_every=REFRESH_S if live else None)(str(db_path), run.id, live)
+    _render_collection_runs(db_path)
     _show_notice(slot)
 
 
